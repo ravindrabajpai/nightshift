@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+.runs/
+.DS_Store
+.env
+
+# Existing machine-specific launcher
+/scripts/llm-switch.sh

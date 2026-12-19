@@ -1,0 +1,10 @@
+worker = "direct"
+endpoint = "http://127.0.0.1:8080/v1"
+model = "default_model"
+tokens = 4096
+timeout = 180
+repairs = 2
+
+[models]
+fast = "mlx-community/Qwen3-Coder-Next-4bit"
+deep = "poolside/Laguna-S-2.1-NVFP4-mlx"

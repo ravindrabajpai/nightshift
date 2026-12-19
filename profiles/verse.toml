@@ -1,0 +1,6 @@
+reader = "verse"
+# Q57 and the latest owner handoff leave the optional Stage G tasks disabled.
+held = ["EWG-01", "EWG-02", "EWG-03", "EWG-04"]
+# Explicit list because todo and satisfied dependencies alone do not grant approval.
+approved = []
+ignore_untracked = ["scripts/llm-switch.sh"]
