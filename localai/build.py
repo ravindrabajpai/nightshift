@@ -312,9 +312,23 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         boards.transition(work, task["id"], action, summary)
         names = names + boards.BOARD_FILES
     tree = stage(work, names if not verse else names[:-1])
+    if verse and action in ("step", "done"):
+        real = git(
+            work,
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--ignore-blank-lines",
+            "HEAD",
+            "--",
+            *[n for n in names if n not in s["protected"]],
+        )
+        if not real:
+            raise ValueError("Only blank lines changed. Implement the current step.")
     gates = list(task["checks"])
     if verse and action in ("step", "done"):
-        gates.append(boards.VERSE_E2E)
+        gates = gates[:1] + boards.quick_gates(names) + gates[1:] + [boards.VERSE_E2E]
     for argv in gates:
         run_check(s, work, task, action, argv, tree, deadline)
         if verse and argv == boards.VERSE_GATES[0]:
@@ -488,12 +502,17 @@ def tick(s, folder, storage, work, deadline, retry=None):
         if not response:
             s["author"] = None
             response = workers.ask(prompt, cfg)
+        replies = folder / "replies"
+        replies.mkdir(mode=0o700, exist_ok=True)
+        reply = replies / f"{len(s['attempts']) + 1:04}.txt"
+        reply.write_text(response)
         s["attempts"].append(
             {
                 "task": task["id"],
                 "model": cfg["model"],
                 "seconds": round(time.monotonic() - start, 2),
                 "chars": len(prompt),
+                "reply": str(reply),
             }
         )
         checkpoint(s, "running")
@@ -576,7 +595,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
             and verse
             and not was_lint
             and s.get("checks")
-            and s["checks"][-1]["argv"] == ["just", "check"]
+            and boards.lints(s["checks"][-1]["argv"])
             and s["checks"][-1]["result"] == "failed"
         ):
             target = editor.lint_target(task, str(exc))
@@ -601,6 +620,8 @@ def tick(s, folder, storage, work, deadline, retry=None):
         )
         s["feedback"] = (
             "Previous candidate discarded. Retry against original step input. "
+            "None of its edits are in the supplied files. Return the complete change "
+            "for this step again, with the problem fixed, not only a correction. "
             + str(exc)[:2800]
         )
         if previous:
@@ -636,7 +657,7 @@ def execute(key, retry_blocked=None, repair_sha=None):
             if (
                 not failed
                 or failed["task"] != retry_blocked
-                or failed["argv"] != ["just", "check"]
+                or not boards.lints(failed["argv"])
                 or failed["result"] != "failed"
             ):
                 raise ValueError("Missing failed check")

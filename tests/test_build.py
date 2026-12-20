@@ -78,6 +78,10 @@ class Build(unittest.TestCase):
         ):
             s = build.execute(key)
         self.assertEqual([e["task"] for e in s["history"]], ["A", "B"])
+        self.assertEqual(
+            [Path(a["reply"]).read_text() for a in s["attempts"]],
+            [answer("wrong"), answer("first"), answer("second")],
+        )
         self.assertEqual(git(self.mirror, "show", s["branch"] + ":value.py"), "second")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual(build.execute(key)["head"], s["head"])
@@ -88,8 +92,9 @@ class Build(unittest.TestCase):
         )
         with patch(
             "localai.workers.ask", side_effect=[answer("wrong")] * 2 + [answer("ok")]
-        ):
+        ) as ask:
             s = build.execute(key)
+        self.assertIn("Return the complete change", ask.call_args_list[1].args[0])
         self.assertEqual([t["state"] for t in s["jobs"]], ["blocked", "todo", "done"])
         self.assertEqual(len(s["history"]), 1)
 
@@ -658,3 +663,60 @@ class Build(unittest.TestCase):
             edit = dict(path="value.py", start=last + 1, end=last, text="three")
             editor.apply(self.repo, [f], [edit], [])
             self.assertEqual(path.read_text(), expected)
+
+    def test_repeated_import_is_dropped(self):
+        path = self.repo / "View.tsx"
+        path.write_text("import { A } from './a';\n\nexport const a = A;\n")
+        f = context.read(self.repo, "View.tsx")
+        f["last"] = 3
+        text = "import { A } from './a';\nimport { B } from './b';\n"
+        edit = dict(path="View.tsx", start=1, end=0, text=text)
+        editor.apply(self.repo, [f], [edit], [])
+        self.assertEqual(path.read_text(), text + "\nexport const a = A;\n")
+
+    def test_web_change_is_linted_before_slow_checks(self):
+        path = self.repo / "apps/web/view.ts"
+        path.parent.mkdir(parents=True)
+        path.write_text("bad\n")
+        self.verse_board("apps/web/view.ts")
+        key = build.start(
+            self.repo, "continue", self.cfg, profile="verse", trusted=True
+        )
+        edit = answer("ok").replace("value.py", "apps/web/view.ts")
+        with (
+            patch.object(build, "check", return_value=(0, "")) as gate,
+            patch("localai.workers.ask", return_value=edit),
+        ):
+            s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        ran = [x.args[1] for x in gate.call_args_list]
+        self.assertEqual(ran[:3], boards.VERSE_GATES)
+        self.assertEqual(
+            ran[3:],
+            boards.VERSE_GATES[:1]
+            + [
+                ["just", "apps-web-deps"],
+                ["npm", "run", "lint", "--prefix", "apps/web"],
+            ]
+            + boards.VERSE_GATES[1:]
+            + [boards.VERSE_E2E],
+        )
+
+    def test_blank_line_change_is_not_a_step(self):
+        self.verse_board()
+        key = build.start(
+            self.repo, "continue", self.cfg, profile="verse", trusted=True
+        )
+        with patch.object(build, "check", return_value=(0, "")):
+            blank = json.dumps(
+                {
+                    "summary": "tidy",
+                    "edits": [dict(path="value.py", start=1, end=0, text="\n")],
+                }
+            )
+            with patch(
+                "localai.workers.ask", side_effect=[blank, answer("ok")]
+            ) as ask:
+                s = build.execute(key)
+        self.assertIn("Only blank lines changed", ask.call_args.args[0])
+        self.assertEqual([h["action"] for h in s["history"]], ["claim", "done"])

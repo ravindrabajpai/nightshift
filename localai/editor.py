@@ -67,6 +67,19 @@ def validate_python(old, candidate):
         )
 
 
+def drop_repeated_imports(old, new):
+    """Remove whole-line JS/TS imports that an edit repeated. They never compile."""
+    kept, seen = [], set()
+    for line in new.splitlines(True):
+        text = line.strip()
+        if re.fullmatch(r"import\s.+\sfrom\s+(['\"])[^'\"]+\1;?", text):
+            if text in seen and old.splitlines().count(text) < 2:
+                continue
+            seen.add(text)
+        kept.append(line)
+    return "".join(kept)
+
+
 def apply(repo, evidence, edits, create):
     if not isinstance(edits, list) or not 1 <= len(edits) <= 50:
         raise ValueError("Expected 1–50 edits")
@@ -124,8 +137,11 @@ def apply(repo, evidence, edits, create):
                 lines[-1] += "\n"
             lines[a - 1 : b] = [text.rstrip("\n") + "\n"] if text else []
             prior = a
-        if "".join(lines) != old:
-            updates[path] = "".join(lines)
+        new = "".join(lines)
+        if path.suffix in (".ts", ".tsx", ".js", ".jsx"):
+            new = drop_repeated_imports(old, new)
+        if new != old:
+            updates[path] = new
             if path.suffix == ".py":
                 validate_python(old, updates[path])
     if not updates:

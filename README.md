@@ -130,7 +130,7 @@ Each of the four entries in `[hybrid.limits]` defaults to 80% and counts activit
 
 ### Diagnosing checks and retries
 
-`./local-ai watch RUN_ID` shows the active check and attempt or subscription request. Use `./local-ai status RUN_ID` for the check history, including durations, exit codes and log paths. The private `.runs/RUN_ID/checks/` directory retains combined stdout and stderr for each attempt, including partial output on timeout. Treat logs as sensitive and inspect them locally before sharing. Only new checks generate these logs.
+`./local-ai watch RUN_ID` shows the active check and attempt or subscription request. Use `./local-ai status RUN_ID` for the check history, including durations, exit codes and log paths. The private `.runs/RUN_ID/checks/` directory retains combined stdout and stderr for each attempt, including partial output on timeout. Raw model replies are kept in `.runs/RUN_ID/replies/`. Treat both as sensitive and inspect them locally before sharing. Only new checks generate these logs.
 
 If Verse's `just test` exits unsuccessfully, the harness retries the entire test command once after two seconds if HEAD, the index and tracked files still match the candidate. Both attempts remain visible. A second failure during a claim interrupts the run. For implementation candidates the normal repair budget applies. Timeouts, process signals, sandbox errors, unexpected tree changes and other commands do not receive this automatic retry. To continue after resolving an interruption, run `./local-ai resume RUN_ID` with the original model server available.
 

@@ -12,6 +12,26 @@ from .projects import ROOT, Board, select
 VERSE_GATES = [["just", "gen-ui-docs"], ["just", "check"], ["just", "test"]]
 # Browser tests run only when a commit changes code. Board-only commits skip them.
 VERSE_E2E = ["just", "e2e"]
+# A changed web app is linted before the slower Rust checks.
+VERSE_WEB = {
+    "apps/web": "apps-web-deps",
+    "ether-web": "ether-web-deps",
+    "plasma-web": "web-deps",
+}
+
+
+def quick_gates(names):
+    """Fast checks for the web apps a step changed. The full gates still follow."""
+    return [
+        gate
+        for app, deps in VERSE_WEB.items()
+        if any(n.startswith(app + "/") for n in names)
+        for gate in (["just", deps], ["npm", "run", "lint", "--prefix", app])
+    ]
+
+
+def lints(argv):
+    return argv == ["just", "check"] or argv[:3] == ["npm", "run", "lint"]
 BOARD_FILES = ["docs/build.html", "docs/done.html", "docs/generated-data.js"]
 
 
