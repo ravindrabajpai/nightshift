@@ -77,6 +77,11 @@ class Limits(unittest.TestCase):
         def run(argv, cwd, timeout, prompt, env, separate):
             self.assertNotIn("OPENAI_API_KEY", env)
             self.assertNotIn("data", argv)
+            if argv[0] == "claude":
+                self.assertEqual(argv[argv.index("--model") + 1], "opus")
+                self.assertEqual(argv[argv.index("--effort") + 1], "high")
+                self.assertEqual(prompt, "data")
+                return 0, "ok"
             if argv[0] == "codex":
                 self.assertIn("read-only", argv)
                 Path(argv[argv.index("-o") + 1]).write_text("ok")
@@ -91,3 +96,38 @@ class Limits(unittest.TestCase):
         with patch("localai.workers.command", side_effect=run):
             for route in self.policy["routes"].values():
                 self.assertEqual(hybrid.invoke(route, "data", 1), "ok")
+
+    def test_claude_pro_usage(self):
+        limits = {
+            "five_hour": dict(
+                utilization=1, utilization_precise=0.6, resets_at=4102444800
+            ),
+            "seven_day": dict(
+                utilization=61, utilization_precise=60.5, resets_at=4102444800
+            ),
+            "seven_day_opus": None,
+            "extra_usage": {"utilization": 0, "resets_at": None},
+        }
+        data = dict(
+            subscription_type="pro", rate_limits_available=True, rate_limits=limits
+        )
+        windows = quotas.parse("claude", data)
+        self.assertEqual(windows["5h"]["used"], 0.6)
+        self.assertEqual(windows["weekly"]["used"], 60.5)
+        limits["seven_day_opus"] = dict(utilization=91, resets_at=4102444800)
+        self.assertEqual(quotas.parse("claude", data)["opus"]["used"], 91)
+        limits["five_hour"]["locked_reason"] = "locked"
+        self.assertIn("unavailable", quotas.available("claude", data))
+
+    def test_independent_pools(self):
+        p = self.policy
+        pools = {"codex", "agy", "agy-opus", "claude"}
+        self.assertEqual(p["limits"], dict.fromkeys(pools, 80))
+        for pool in pools:
+            p["limits"] = dict.fromkeys(pools, 0)
+            p["limits"][pool] = 80
+            for role in ("plan", "repair", "review"):
+                name = hybrid.choose(
+                    p, role, dict.fromkeys(pools, self.windows), [], None
+                )
+                self.assertEqual(p["routes"][name]["pool"], pool)

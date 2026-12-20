@@ -131,8 +131,14 @@ def dispatch(s, task, role, prompt, deadline, exclude=None):
     events = s.setdefault("frontier", [])
     blocked = {exclude}
     if exclude:
-        model = policy["routes"][exclude]["model"]
-        blocked.update(k for k, r in policy["routes"].items() if r["model"] == model)
+        author = policy["routes"][exclude]
+        group = author.get("review_group")
+        blocked.update(
+            k
+            for k, r in policy["routes"].items()
+            if r["model"] == author["model"]
+            or (group and r.get("review_group") == group)
+        )
     while True:
         try:
             return attempt(s, task, role, prompt, deadline, blocked, policy, events)

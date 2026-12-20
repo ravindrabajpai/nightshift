@@ -359,3 +359,23 @@ class Build(unittest.TestCase):
         invoke.return_value = '{"pass":true,"findings":[]}'
         self.assertEqual(build.execute(key)["status"], "finished")
         ask.assert_called_once()
+
+    def test_opus_cannot_review_across_subscriptions(self):
+        import time
+        from localai import hybrid
+
+        key, meter, invoke, _ = self.hybrid_run()
+        state = runner.load(key)
+        windows = meter.return_value["codex"]
+        for author, pool in [("opus", "claude"), ("opus-pro", "agy-opus")]:
+            meter.return_value = {pool: windows}
+            with self.assertRaises(hybrid.Deferred):
+                hybrid.dispatch(
+                    state,
+                    state["jobs"][0],
+                    "review",
+                    "diff",
+                    time.monotonic() + 30,
+                    author,
+                )
+        invoke.assert_not_called()

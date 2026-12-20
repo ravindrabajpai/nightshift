@@ -74,11 +74,22 @@ def parse(provider, data):
         if not data.get("subscription_type") or not data.get("rate_limits_available"):
             raise ValueError("Subscription unavailable")
         result = {}
-        for key, item in data["rate_limits"].items():
-            if isinstance(item, dict) and "used_percentage" in item:
-                result[{"five_hour": "5h", "seven_day": "weekly"}.get(key, key)] = (
-                    window(item["used_percentage"], item["resets_at"])
-                )
+        for key, name in (
+            ("five_hour", "5h"),
+            ("seven_day", "weekly"),
+            ("seven_day_opus", "opus"),
+        ):
+            item = data["rate_limits"].get(key)
+            if item is None:
+                continue
+            if item.get("locked_reason"):
+                raise ValueError("Claude quota locked")
+            used = item.get("utilization_precise")
+            if used is None:
+                used = item.get("utilization")
+            if used is None:
+                used = item["used_percentage"]
+            result[name] = window(used, item["resets_at"])
     else:
         if data.get("status") != "SUCCESS":
             raise ValueError("Usage unavailable")

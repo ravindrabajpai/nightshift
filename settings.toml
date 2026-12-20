@@ -18,22 +18,22 @@ target_percent = 80
 guard_points = 3
 poll_seconds = 300
 timeout = 180
-plan = ["sol", "carbon", "neon", "astra", "opus"]
-repair = ["astra", "opus", "neon", "sol", "carbon"]
-review = ["opus", "astra", "neon", "carbon", "sol"]
+plan = ["sol", "carbon", "neon", "astra", "opus", "opus-pro"]
+repair = ["astra", "opus", "opus-pro", "neon", "sol", "carbon"]
+review = ["opus", "opus-pro", "astra", "neon", "carbon", "sol"]
 
-# Optional overrides in percentage points. Both windows must have room.
+# Each pool overrides target_percent. Set a pool to 0 to disable it.
 [hybrid.limits]
-# codex = 75
-# agy = 70
-# agy-opus = 60
-# claude = 70
+codex = 80
+agy = 80
+agy-opus = 80
+claude = 80
 
 [hybrid.routes]
 sol = { pool = "codex", model = "gpt-6.2-sol" }
 astra = { pool = "codex", model = "gpt-6.2-astra", effort = "high" }
 neon = { pool = "agy", model = "gemini-4-neon-high" }
 carbon = { pool = "agy", model = "gemini-4-carbon-high" }
-opus = { pool = "agy-opus", model = "claude-opus-5-5-high" }
-# To use a separately signed-in Claude Code subscription, replace opus above with
-# opus = { pool = "claude", model = "claude-opus-5-5", effort = "high" }
+opus = { pool = "agy-opus", model = "claude-opus-5-5-high", review_group = "opus" }
+# Claude Code currently advertises Opus 5.5 under the opus alias.
+opus-pro = { pool = "claude", model = "opus", effort = "high", review_group = "opus" }
