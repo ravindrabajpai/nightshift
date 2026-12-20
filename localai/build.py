@@ -226,7 +226,10 @@ def handover(s, storage):
     s["head"] = pending["commit"]
     job = next(j for j in s["jobs"] if j["id"] == pending["task"])
     action = pending["action"]
-    job["state"] = "doing" if action in ("claim", "step") else action
+    if action == "reclaim":
+        job.pop("reason", None)
+        s.update(active=job["id"], planned=None, advice="")
+    job["state"] = "doing" if action in ("claim", "step", "reclaim") else action
     if action == "step":
         job["cursor"] += 1
     s.pop("candidate", None)
@@ -370,7 +373,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
     checkpoint(s, "delivering")
 
 
-def tick(s, folder, storage, work, deadline):
+def tick(s, folder, storage, work, deadline, retry=None):
     verse = s["profile"] == "verse"
     task = boards.next_job(s["jobs"])
     if verse:
@@ -381,7 +384,7 @@ def tick(s, folder, storage, work, deadline):
             check=True,
             timeout=30,
         )
-        fresh, reason = boards.verse(work)
+        fresh, reason = boards.verse(work, retry=retry) if retry else boards.verse(work)
         if not fresh:
             s["reason"] = reason
             return False
@@ -389,13 +392,39 @@ def tick(s, folder, storage, work, deadline):
             raise PermissionError(
                 "Verse needs Docker and local build tools. Use --trusted-checks on trusted code."
             )
+        if retry:
+            job = next(t for t in s["jobs"] if t["id"] == retry)
+            if (
+                job["state"] != "blocked"
+                or task
+                or job["files"] != fresh["files"]
+                or job["create"] != fresh["create"]
+                or job["steps"][job["cursor"] :] != fresh["steps"]
+            ):
+                raise ValueError("Retry task or scope changed")
+            checkpoint(s, "reclaiming")
+            transaction(
+                s,
+                work,
+                storage,
+                job,
+                "reclaim",
+                [],
+                "Reclaim " + retry + " for an explicit retry",
+                deadline,
+            )
+            return True
         if task and task["id"] != fresh["id"]:
             raise ValueError("Board and ledger disagree")
         if not task:
             task = fresh
             s["jobs"].append(task)
         else:
-            task.update(goal=fresh["goal"], handoff=fresh["handoff"])
+            task.update(
+                goal=fresh["goal"],
+                handoff=fresh["handoff"],
+                references=fresh.get("references", {}),
+            )
     if not task:
         s["reason"] = "no eligible tasks remaining"
         return False
@@ -537,12 +566,20 @@ def tick(s, folder, storage, work, deadline):
     return True
 
 
-def execute(key):
+def execute(key, retry_blocked=None):
     folder = runner.RUNS / key
     storage = folder / "repo"
     with (folder / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         s = runner.load(key)
+        if retry_blocked and (
+            s["profile"] != "verse"
+            or s["status"] != "blocked"
+            or not s["history"]
+            or s["history"][-1]["action"] != "blocked"
+            or s["history"][-1]["task"] != retry_blocked
+        ):
+            raise ValueError("Only the last blocked Verse task can be reclaimed")
         if s["status"] == "finished":
             return s
         fingerprint = hashlib.sha256(s["repo"].encode()).hexdigest()
@@ -579,7 +616,9 @@ def execute(key):
                         )
                         git(work, "remote", "remove", "origin")
                         git(work, "checkout", "-q", "--detach", s["head"])
-                        if not tick(s, folder, storage, work, deadline):
+                        result = tick(s, folder, storage, work, deadline, retry_blocked)
+                        retry_blocked = None
+                        if not result:
                             incomplete = any(t["state"] != "done" for t in s["jobs"])
                             checkpoint(s, "blocked" if incomplete else "finished")
                             return s

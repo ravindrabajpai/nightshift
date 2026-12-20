@@ -222,8 +222,8 @@ class Build(unittest.TestCase):
         )
         original = boards.verse
 
-        def schedule(repo):
-            return original(repo, {"approved": ["PB-1"], "held": []})
+        def schedule(repo, retry=None):
+            return original(repo, {"approved": ["PB-1"], "held": []}, retry=retry)
 
         key = build.start(
             self.repo, "continue", self.cfg, profile="verse", trusted=True
@@ -245,6 +245,25 @@ class Build(unittest.TestCase):
             '"state": "done"',
             git(runner.RUNS / key / "repo", "show", s["head"] + ":docs/done.html"),
         )
+
+        key = build.start(
+            self.repo, "continue", self.cfg, profile="verse", trusted=True
+        )
+        with (
+            patch.object(boards, "verse", side_effect=schedule),
+            patch.object(build, "check", return_value=(0, "")),
+        ):
+            with patch("localai.workers.ask", return_value=answer("bad")):
+                self.assertEqual(build.execute(key)["status"], "blocked")
+            with self.assertRaises(ValueError):
+                build.execute(key, retry_blocked="other")
+            with patch("localai.workers.ask", return_value=answer("ok")) as worker:
+                saved = build.execute(key, retry_blocked="PB-1")
+            self.assertEqual(
+                [e["action"] for e in saved["history"]],
+                ["claim", "blocked", "reclaim", "done"],
+            )
+            self.assertIn("committed the claim", worker.call_args.args[0])
 
     def test_escalate_once(self):
         self.cfg.update(escalate="other")
@@ -436,3 +455,41 @@ class Build(unittest.TestCase):
                 time.monotonic() + 10,
             )
         self.assertEqual(failed.call_count, 2)
+
+    def test_read_first_is_local_and_read_only(self):
+        docs = self.repo / "docs"
+        docs.mkdir()
+        (docs / "build.html").write_text(
+            '<details class="spec" id="A"><dt>Read first</dt><dd>'
+            '<a href="guide.html#rules">Rules</a>'
+            '<a href="../private.html#secret">Other</a></dd></details>'
+        )
+        (docs / "guide.html").write_text(
+            '<section id="rules">Do <strong>this</strong></section><section>unrelated</section>'
+        )
+        self.assertEqual(
+            boards.references(self.repo, "A"), {"docs/guide.html#rules": "Do this"}
+        )
+
+    def test_mutated_worktree_prevents_retry(self):
+        import time
+
+        key = self.start(self.job("A", "ok"))
+        state = runner.load(key)
+        state["profile"] = "verse"
+        tree = git(self.repo, "write-tree")
+        (self.repo / "value.py").write_text("mutated")
+        with (
+            patch.object(build, "check", return_value=(1, "failure")) as gate,
+            self.assertRaisesRegex(RuntimeError, "changed candidate"),
+        ):
+            build.run_check(
+                state,
+                self.repo,
+                {"id": "A"},
+                "claim",
+                ["just", "test"],
+                tree,
+                time.monotonic() + 10,
+            )
+        gate.assert_called_once()

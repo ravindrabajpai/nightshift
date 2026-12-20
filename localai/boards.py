@@ -4,8 +4,9 @@ import json
 import re
 import tomllib
 from datetime import datetime
-from html import escape
+from html import escape, unescape
 
+from . import context
 from .projects import ROOT, Board, select
 
 VERSE_GATES = [["just", "gen-ui-docs"], ["just", "check"], ["just", "test"]]
@@ -73,13 +74,64 @@ def generic(queue, objective, files, check):
     return jobs
 
 
-def verse(repo, policy=None):
+def references(repo, key):
+    """Bounded, read-only evidence from this task's local Read first links."""
+    page = (repo / BOARD_FILES[0]).read_text()
+    spec = re.search(
+        r'<details class="spec" id="' + re.escape(key) + r'">(.*?)</details>',
+        page,
+        re.S,
+    )
+    links = (
+        re.search(r"<dt>Read first</dt>\s*<dd>(.*?)</dd>", spec[1], re.S)
+        if spec
+        else None
+    )
+    result = {}
+    if links:
+        for name, anchor in re.findall(
+            r'href="([a-zA-Z0-9_-]+\.html)#([a-zA-Z0-9_-]+)"', links[1]
+        )[:4]:
+            path = "docs/" + name
+            if not context.safe(repo, path) or path in BOARD_FILES:
+                continue
+            body = (repo / path).read_text()
+            match = re.search(
+                r'<(header|section|h[2-5])[^>]* id="' + re.escape(anchor) + r'"[^>]*>',
+                body,
+            )
+            if match:
+                end = (
+                    r"</" + match[1] + r">"
+                    if match[1] in ("header", "section")
+                    else r"<h[2-5]\b|</section>"
+                )
+                block = re.split(end, body[match.end() :], maxsplit=1)[0]
+                text = " ".join(unescape(re.sub(r"<[^>]*>", " ", block)).split())
+                if not context.KEY.search(text):
+                    result[path + "#" + anchor] = text[:3200]
+    return result
+
+
+def verse(repo, policy=None, retry=None):
     if policy is None:
         policy = tomllib.loads((ROOT / "profiles/verse.toml").read_text())
     board, archive = [Board((repo / p).read_text()).blocks for p in BOARD_FILES[:2]]
     tasks = json.loads(board["tasks"])
     done = {t["id"] for t in json.loads(archive["tasks-done"]) if t["state"] == "done"}
+    if retry:
+        row = next((r for r in tasks if r["id"] == retry), None)
+        if (
+            not row
+            or row["state"] != "blocked"
+            or row["agent"] != "local-ai"
+            or any(r["state"] == "doing" for r in tasks)
+        ):
+            raise ValueError("Expected our own blocked task and no active work")
+        row["state"] = "doing"
     key, reason = select(tasks, done, policy, [])
+    if retry and key != retry:
+        raise ValueError("Blocked task no longer eligible")
     if not key:
         return None, reason
     row = next(t for t in tasks if t["id"] == key)
@@ -99,6 +151,7 @@ def verse(repo, policy=None):
     return {
         "id": key,
         "goal": board[key],
+        "references": references(repo, key),
         "files": scope,
         "deps": [],
         "state": row["state"],
@@ -135,16 +188,23 @@ def transition(repo, key, action, detail):
     b, d = build.read_text(), done.read_text()
     rows = json.loads(Board(b).blocks["tasks"])
     row = next(t for t in rows if t["id"] == key)
-    if action == "claim":
+    if action == "reclaim":
+        if row["state"] != "blocked" or row["agent"] != "local-ai":
+            raise ValueError("Blocked task ownership changed")
+    elif action == "claim":
         if row["state"] != "todo":
             raise ValueError("Expected unclaimed task")
     elif row["state"] != "doing" or row["agent"] != "local-ai":
         raise ValueError("Task ownership changed")
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     row.update(
-        state={"claim": "doing", "step": "doing", "blocked": "blocked", "done": "done"}[
-            action
-        ],
+        state={
+            "reclaim": "doing",
+            "claim": "doing",
+            "step": "doing",
+            "blocked": "blocked",
+            "done": "done",
+        }[action],
         agent="local-ai",
         updated=stamp,
     )
@@ -200,7 +260,7 @@ def transition(repo, key, action, detail):
         f'<article class="handoff"><h4>{stamp} · local-ai · {key}</h4><ul>'
         f"<li>Did: {message}</li><li>Code state: {action}. Required checks gate this commit.</li>"
         "<li>Uncommitted work: None in the isolated branch after commit.</li>"
-        f"<li>Resume at: {key if action in ('step', 'claim') else 'next approved task'}.</li>"
+        f"<li>Resume at: {key if action in ('step', 'claim', 'reclaim') else 'next approved task'}.</li>"
         "<li>Next step: Recheck dependencies and Owner decisions.</li>"
         "<li>Watch out: Respect outstanding holds.</li></ul></article>"
     )

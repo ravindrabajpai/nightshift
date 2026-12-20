@@ -45,6 +45,8 @@ def run():
         p = sub.add_parser(action)
         if action in ("resume", "status", "pause", "watch", "diff"):
             p.add_argument("id")
+            if action == "resume":
+                p.add_argument("--retry-blocked", metavar="TASK")
             continue
         p.add_argument("--repo", type=Path, default=Path.cwd())
         if action != "ask":
@@ -114,7 +116,7 @@ def run():
             if a.action == "watch":
                 return operations.watch(a.id)
             if a.action == "resume":
-                state = build.execute(a.id)
+                state = build.execute(a.id, retry_blocked=a.retry_blocked)
             print(json.dumps(build.status(state), indent=2))
             return int(state["status"] not in ("finished", "running", "created"))
         if a.action in ("pause", "watch", "diff"):
