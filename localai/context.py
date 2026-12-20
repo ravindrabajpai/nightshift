@@ -150,11 +150,17 @@ def evidence(repo, mapping, query, scope, extra):
                 if not safe(repo, guide) or KEY.search((repo / guide).read_text()):
                     raise ValueError("Cannot safely include repository instructions")
                 guides[guide] = (repo / guide).read_text()
-        if len(item["text"]) > 15000:
-            item["text"] = item["text"][:15000]
+        cap = 8000 if name.endswith(".html") else 15000
+        if len(item["text"]) > cap:
+            # Cut between lines. An edit to half a line would lose the rest of it.
+            end = item["text"].rfind("\n", 0, cap) + 1
+            item["text"] = item["text"][: end or cap]
+        size = sum(len(x["text"]) for x in excerpts)
+        # Requested excerpts may use more space than automatic suggestions.
+        limit = 46000 if (name, start) in extra else 36000
+        if excerpts and size + len(item["text"]) > limit:
+            continue
         excerpts.append(item)
-        if sum(len(x["text"]) for x in excerpts) >= 36000:
-            break
     return {"files": excerpts, "instructions": guides, "paths": ranked[:80]}
 
 

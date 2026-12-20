@@ -720,3 +720,71 @@ class Build(unittest.TestCase):
                 s = build.execute(key)
         self.assertIn("Only blank lines changed", ask.call_args.args[0])
         self.assertEqual([h["action"] for h in s["history"]], ["claim", "done"])
+
+    def test_model_is_told_when_reads_run_out(self):
+        (self.repo / "long.py").write_text("x = 1\n" * 900)
+        git(self.repo, "add", ".")
+        git(
+            self.repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "long",
+        )
+        row = self.job("A", "ok")
+        row["files"].append("long.py")
+        key = self.start(row)
+        reads = [
+            json.dumps({"read": [{"path": "long.py", "start": n}]})
+            for n in (10, 200, 400, 600)
+        ]
+        with patch("localai.workers.ask", side_effect=[*reads, answer("ok")]) as ask:
+            s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        prompts = [c.args[0] for c in ask.call_args_list]
+        self.assertIn("4 more time(s)", prompts[0])
+        self.assertIn("1 more time(s)", prompts[3])
+        self.assertTrue(prompts[4].endswith("from the supplied source."))
+
+    def test_reads_keep_edited_files_visible(self):
+        names = ["main.ts", "a.ts", "b.ts", "c.ts"]
+        for name in names:
+            (self.repo / name).write_text(f"// {name}\n" + ("x" * 99 + "\n") * 140)
+        mapping = {n: {} for n in names}
+        wanted = [("main.ts", 1), ("c.ts", 1), ("b.ts", 1), ("a.ts", 1)]
+        e = context.evidence(self.repo, mapping, "x", names, wanted)
+        self.assertEqual([f["path"] for f in e["files"]], ["main.ts", "c.ts", "b.ts"])
+
+    def test_dropped_file_can_be_requested_again(self):
+        names = ["a.py", "b.py", "c.py", "d.py"]
+        for name in names:
+            (self.repo / name).write_text(("x" * 99 + "\n") * 140)
+        git(self.repo, "add", ".")
+        git(
+            self.repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "large",
+        )
+        row = self.job("A", "ok")
+        row["files"].extend(names)
+        key = self.start(row)
+
+        def read(*names):
+            return json.dumps({"read": [{"path": n, "start": 1} for n in names]})
+
+        replies = [read("a.py"), read("b.py", "c.py", "d.py"), read("a.py")]
+        with patch(
+            "localai.workers.ask", side_effect=[*replies, read("value.py"), answer("ok")]
+        ):
+            s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        self.assertEqual(s["failures"], 0)
+        self.assertFalse([a for a in s["attempts"] if a.get("failure")])

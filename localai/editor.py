@@ -21,6 +21,9 @@ To create a permitted new path use start=1,end=0. To see more source instead ret
 Do not weaken checks or change unrelated behavior. Do not invent results.
 """
 
+# Extra source requests allowed in one attempt, before the reply that must hold edits.
+READS = 4
+
 
 def numbered(data):
     for f in data["files"]:
@@ -165,7 +168,10 @@ def propose(repo, cache, task, state, call):
     )
     if set(task["create"]) & protected:
         raise PermissionError("Protected creation path")
-    for turn in range(5):
+    # Files being edited stay visible. Later requests follow, newest first.
+    pinned, asked = extra, []
+    for turn in range(READS + 1):
+        extra = pinned + [r for r in asked if r not in pinned]
         data = context.evidence(
             repo,
             mapping,
@@ -220,6 +226,13 @@ Return raw JSON only, no commands or commentary.
                     "allowed_new_files": task["create"],
                 }
             )
+        left = READS - turn
+        prompt += (
+            f"\nYou may request more source {left} more time(s), up to 4 paths each. "
+            "Request everything you need together."
+            if left
+            else "\nNo more reads are allowed. Return the edits now from the supplied source."
+        )
         if len(prompt) > 105000:
             raise ValueError("Prompt exceeds budget")
         response = call(prompt)
@@ -232,7 +245,10 @@ Return raw JSON only, no commands or commentary.
             raise PermissionError(str(result["decision"])[:300])
         if "read" in result:
             requested = [(r["path"], r["start"]) for r in result["read"][:4]]
-            if not requested or all(r in extra for r in requested):
+            shown = [(f["path"], f["start"]) for f in data["files"]]
+            if not requested or all(
+                r in shown and r in extra for r in requested
+            ):
                 raise ValueError("Repeated read")
             if state.get("profile") == "verse" and any(
                 name not in data["paths"]
@@ -243,7 +259,7 @@ Return raw JSON only, no commands or commentary.
                     "\nRead denied. Request only paths in the supplied paths list. Handoff and claim are complete."
                 )
                 continue
-            extra = requested + extra
+            asked = requested + [r for r in asked if r not in requested]
             continue
         if not isinstance(result.get("summary"), str) or not result["summary"].strip():
             raise ValueError("Include a concise summary")
