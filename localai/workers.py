@@ -11,9 +11,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def command(argv, cwd, timeout, payload="", env=None, separate=False):
+def command(argv, cwd, timeout, payload="", env=None, separate=False, log=None):
     with (
-        tempfile.TemporaryFile() as out,
+        log.open("x+b") if log else tempfile.TemporaryFile() as out,
         subprocess.Popen(
             argv,
             cwd=cwd,

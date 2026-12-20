@@ -362,6 +362,7 @@ class Build(unittest.TestCase):
 
     def test_opus_cannot_review_across_subscriptions(self):
         import time
+
         from localai import hybrid
 
         key, meter, invoke, _ = self.hybrid_run()
@@ -379,3 +380,59 @@ class Build(unittest.TestCase):
                     author,
                 )
         invoke.assert_not_called()
+
+    def test_retry_verse_gate_and_store_full_logs(self):
+        import time
+
+        key = self.start(self.job("A", "ok"))
+        state = runner.load(key)
+        state["profile"] = "verse"
+        tree = git(self.repo, "write-tree")
+
+        original = build.check
+
+        def gate(work, argv, limit, trusted, log):
+            return original(
+                work,
+                [
+                    sys.executable,
+                    "-c",
+                    "print('EARLY');print('x'*120000);raise SystemExit(1)",
+                ]
+                if len(state["checks"]) == 1
+                else [sys.executable, "-c", "print('pass')"],
+                limit,
+                trusted,
+                log,
+            )
+
+        with (
+            patch.object(build, "check", side_effect=gate),
+            patch("localai.build.time.sleep"),
+        ):
+            build.run_check(
+                state,
+                self.repo,
+                {"id": "A"},
+                "claim",
+                ["just", "test"],
+                tree,
+                time.monotonic() + 10,
+            )
+        self.assertEqual([e["result"] for e in state["checks"]], ["failed", "passed"])
+        self.assertTrue(Path(state["checks"][0]["log"]).read_text().startswith("EARLY"))
+        with (
+            patch.object(build, "check", return_value=(1, "FAIL test-case")) as failed,
+            patch("localai.build.time.sleep"),
+            self.assertRaisesRegex(ValueError, "FAIL test-case"),
+        ):
+            build.run_check(
+                state,
+                self.repo,
+                {"id": "A"},
+                "claim",
+                ["just", "test"],
+                tree,
+                time.monotonic() + 10,
+            )
+        self.assertEqual(failed.call_count, 2)

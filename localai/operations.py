@@ -23,6 +23,16 @@ def sample():
         return "swap unavailable"
 
 
+def activity(s):
+    for event in reversed(s.get("checks", [])):
+        if event["result"] == "running":
+            return f'{event["action"]} {" ".join(event["argv"][:2])} attempt {event["attempt"]}'
+    frontier = s.get("frontier", [])
+    if frontier and frontier[-1]["result"] == "started":
+        return f'{frontier[-1]["role"]} via {frontier[-1]["route"]}'
+    return s.get("reason", "")[:160]
+
+
 def watch(key):
     while True:
         s = runner.load(key)
@@ -32,7 +42,10 @@ def watch(key):
             len(s["history"]),
             "commits",
             len(s["attempts"]),
-            "calls",
+            "worker calls",
+            len(s.get("frontier", [])),
+            "subscription requests",
+            activity(s),
             sample(),
             flush=True,
         )

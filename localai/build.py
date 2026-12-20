@@ -3,13 +3,14 @@
 import fcntl
 import hashlib
 import json
+import re
 import subprocess
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from . import boards, editor, hybrid, runner, workers
+from . import boards, context, editor, hybrid, runner, workers
 from .projects import ROOT, git, inspect
 
 
@@ -150,6 +151,7 @@ def status(s):
         "uat": str(runner.RUNS / s["id"] / "UAT.md")
         if s["cfg"].get("use_hybrid")
         else None,
+        "checks": s.get("checks", []),
         "frontier": s.get("frontier", []),
         "repository": str(runner.RUNS / s["id"] / "repo"),
         "tasks": [(t["id"], t["state"]) for t in s["jobs"]],
@@ -172,9 +174,9 @@ def validate_source(s):
         raise ValueError("Source changed since start. Reconcile it before resuming.")
 
 
-def check(work, argv, limit, trusted):
+def check(work, argv, limit, trusted, log=None):
     if trusted:
-        return workers.command(argv, work, limit)
+        return workers.command(argv, work, limit, log=log)
     # Sandboxed checks have no network or home access. Use installed system tools.
     if not Path("/usr/bin/sandbox-exec").exists():
         raise ValueError(
@@ -198,7 +200,7 @@ def check(work, argv, limit, trusted):
         "LC_ALL": "C",
     }
     return workers.command(
-        ["/usr/bin/sandbox-exec", "-p", policy, *argv], work, limit, env=env
+        ["/usr/bin/sandbox-exec", "-p", policy, *argv], work, limit, env=env, log=log
     )
 
 
@@ -240,6 +242,66 @@ def stage(work, names):
     return git(work, "write-tree")
 
 
+def run_check(s, work, task, action, argv, tree, deadline):
+    folder = runner.RUNS / s["id"]
+    logs = folder / "checks"
+    logs.mkdir(mode=0o700, exist_ok=True)
+    events = s.setdefault("checks", [])
+    retries = 1 if s["profile"] == "verse" and argv == ["just", "test"] else 0
+    for attempt in range(retries + 1):
+        limit = min(s["cfg"].get("check_timeout", 900), deadline - time.monotonic())
+        if limit <= 0 or (attempt and (folder / "pause").exists()):
+            raise TimeoutError("Paused at verification checkpoint")
+        log = logs / f"{len(events) + 1:04}-{action}-{uuid.uuid4().hex[:8]}.log"
+        event = dict(
+            task=task["id"],
+            action=action,
+            argv=argv,
+            attempt=attempt + 1,
+            log=str(log),
+            started=time.time(),
+            result="running",
+        )
+        events.append(event)
+        runner.save(folder, s)
+        try:
+            code, output = check(work, argv, limit, s["trusted"], log=log)
+        except subprocess.TimeoutExpired as exc:
+            event["result"] = "timeout"
+            raise TimeoutError(f"Check timed out. See {log}") from exc
+        except BaseException:
+            event["result"] = "interrupted"
+            raise
+        finally:
+            event["seconds"] = round(time.time() - event["started"], 2)
+        event.update(code=code, result="failed" if code else "passed")
+        runner.save(folder, s)
+        if not code:
+            return
+        if code < 0 or "sandbox_apply:" in output:
+            raise RuntimeError(f"Check process or sandbox failed ({code}). See {log}")
+        clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output)
+        failures = [
+            line.strip()
+            for line in clean.splitlines()
+            if re.search(r"FAIL|AssertionError|Error:|× |❯ .*:\d+", line)
+        ]
+        detail = "\n".join(failures[:6])[:900] + "\n" + clean[-1300:]
+        if context.KEY.search(detail):
+            detail = "Possible sensitive content. Inspect the private log."
+        if attempt >= retries:
+            raise ValueError(
+                f"{' '.join(argv[:2])} exited {code}. See {log}\n" + detail
+            )
+        if (
+            git(work, "write-tree") != tree
+            or git(work, "diff", "--name-only")
+            or git(work, "rev-parse", "HEAD") != s["head"]
+        ):
+            raise RuntimeError(f"Failed check changed candidate. See {log}")
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+
+
 def transaction(s, work, storage, task, action, names, summary, deadline):
     verse = s["profile"] == "verse"
     if verse:
@@ -247,16 +309,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         names = names + boards.BOARD_FILES
     tree = stage(work, names if not verse else names[:-1])
     for argv in task["checks"]:
-        limit = min(s["cfg"].get("check_timeout", 900), deadline - time.monotonic())
-        if limit <= 0:
-            raise TimeoutError("Build budget reached")
-        code, output = check(work, argv, limit, s["trusted"])
-        if code:
-            if code < 0 or "sandbox_apply:" in output:
-                raise RuntimeError(
-                    f"Check process or sandbox failed: {code} {output[-300:]}"
-                )
-            raise ValueError(f"{argv[0]} exited {code}: " + output[-2400:])
+        run_check(s, work, task, action, argv, tree, deadline)
         if verse and argv == boards.VERSE_GATES[0]:
             if git(work, "write-tree") != tree or git(
                 work, "diff", "--name-only", "--", ".", ":!docs/generated-data.js"
@@ -495,6 +548,7 @@ def execute(key):
         fingerprint = hashlib.sha256(s["repo"].encode()).hexdigest()
         with (runner.RUNS / fingerprint).open("a") as project_lock:
             fcntl.flock(project_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            s["reason"] = ""
             deadline = time.monotonic() + s["seconds"]
             (folder / "pause").unlink(missing_ok=True)
             try:
