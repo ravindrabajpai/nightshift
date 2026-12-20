@@ -493,3 +493,33 @@ class Build(unittest.TestCase):
                 time.monotonic() + 10,
             )
         gate.assert_called_once()
+
+    def test_lint_repair_limits(self):
+        task = {"files": ["src"]}
+        output = "/tmp/work/src/View.tsx\n  2:5  error  Unused assignment  no-useless-assignment\n"
+        target = editor.lint_target(task, output)
+        self.assertEqual(target[:2], ("src/View.tsx", 2))
+        self.assertIsNone(editor.lint_target(task, output + output))
+        self.assertIsNone(editor.lint_target(task, output.replace("src/", "tools/")))
+        (self.repo / "src").mkdir()
+        view = self.repo / "src/View.tsx"
+        view.write_text(
+            "function preview() {\n  let host = '';\n  host = 'example'; return host;\n}\n"
+        )
+
+        def edit(line, text):
+            return lambda prompt: json.dumps(
+                {"edits": [dict(path="src/View.tsx", start=line, end=line, text=text)]}
+            )
+
+        with self.assertRaises(ValueError):
+            editor.repair_lint(self.repo, target, edit(3, ""))
+        with self.assertRaises(ValueError):
+            editor.repair_lint(
+                self.repo, target, edit(2, "// eslint-disable-next-line")
+            )
+        self.assertEqual(
+            editor.repair_lint(self.repo, target, edit(2, "  let host: string;")),
+            ["src/View.tsx"],
+        )
+        self.assertIn("let host: string;", view.read_text())

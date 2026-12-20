@@ -239,3 +239,46 @@ Return raw JSON only, no commands or commentary.
             ) from exc
         return names, " ".join(str(result["summary"]).split())[:180]
     raise ValueError("Read budget exhausted")
+
+
+def lint_target(task, output):
+    """Only a single, located ESLint error in an existing scoped source file."""
+    clean = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", output)
+    errors = re.findall(r"^\s*(\d+):\d+\s+error\s+(.+)$", clean, re.M)
+    if len(errors) != 1:
+        return None
+    match = re.search(
+        r"^/[^\n]+/work/([^\n]+\.[jt]sx?)\n\s*\d+:\d+\s+error", clean, re.M
+    )
+    if not match:
+        return None
+    name = match[1]
+    if not any(
+        name == p or name.startswith(p.rstrip("/") + "/") for p in task["files"]
+    ):
+        return None
+    return name, int(errors[0][0]), errors[0][1][:400]
+
+
+def repair_lint(repo, target, call):
+    name, line, message = target
+    f = context.read(repo, name, max(1, line - 14), 30)
+    f["last"] = f["start"] + len(f["text"].splitlines()) - 1
+    numbered({"files": [f]})
+    answer = parse(
+        call(
+            RULES
+            + json.dumps({"file": f, "line": line, "eslint": message})
+            + "\nFix only the ESLint error on the numbered line. Preserve behavior, types and indentation. No suppressions. Return one minimal replacement edit as JSON."
+        )
+    )
+    edits = answer["edits"]
+    if (
+        len(edits) != 1
+        or not (edits[0]["start"] <= line <= edits[0]["end"])
+        or edits[0]["end"] - edits[0]["start"] > 4
+        or len(edits[0]["text"].splitlines()) > 5
+        or re.search(r"eslint-disable|@ts-ignore|@ts-nocheck", edits[0]["text"])
+    ):
+        raise ValueError("Expected one localized lint correction")
+    return apply(repo, [f], edits, [])

@@ -233,6 +233,7 @@ def handover(s, storage):
     if action == "step":
         job["cursor"] += 1
     s.pop("candidate", None)
+    s.pop("lint_attempted", None)
     s["history"].append(s.pop("pending"))
     if action == "blocked":
         job["reason"] = s["feedback"][:500]
@@ -440,7 +441,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
             return True
         task["state"] = "doing"
         checkpoint(s, "running")
-    if s["failures"] > s["cfg"]["repairs"]:
+    if s["failures"] > s["cfg"]["repairs"] and not s.get("lint_retry"):
         if verse:
             transaction(
                 s,
@@ -459,7 +460,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
         return True
 
     assisted = s["cfg"].get("use_hybrid")
-    if assisted and not s.get("candidate"):
+    if assisted and not s.get("candidate") and not s.get("lint_retry"):
         hybrid.prepare(s, task, deadline)
 
     def call(prompt, model=None):
@@ -517,7 +518,33 @@ def tick(s, folder, storage, work, deadline, retry=None):
                 )
             subprocess.run(["git", "apply", "-"], input=payload, cwd=work, check=True)
         else:
-            names, summary = editor.propose(work, folder, task, s, call)
+            if s.get("lint_retry"):
+                digest, target, author = s["lint_retry"]
+                s["lint_attempted"] = True
+                payload = (folder / "pending.patch").read_bytes()
+                if hashlib.sha256(payload).hexdigest() != digest:
+                    raise hybrid.Deferred("Lint candidate changed")
+                name = target[0]
+                if not context.safe(work, name) or name in s["protected"]:
+                    raise hybrid.Deferred("Unsafe lint path")
+                subprocess.run(
+                    ["git", "apply", "--index", "-"],
+                    input=payload,
+                    cwd=work,
+                    check=True,
+                )
+                if git(
+                    work, "diff", "--cached", "--name-status"
+                ) != "M\t" + name or git(work, "diff", "--cached", "--summary"):
+                    raise hybrid.Deferred("Expected a single modified source file")
+                names = editor.repair_lint(
+                    work, target, lambda prompt: call(prompt, s["cfg"]["model"])
+                )
+                summary = task["steps"][task["cursor"]] if task["steps"] else task["id"]
+                s["author"] = author
+                s.pop("lint_retry")
+            else:
+                names, summary = editor.propose(work, folder, task, s, call)
             if assisted:
                 stage(work, names)
                 payload = subprocess.check_output(
@@ -538,7 +565,20 @@ def tick(s, folder, storage, work, deadline, retry=None):
         action = "step" if task["cursor"] + 1 < len(task["steps"]) else "done"
         transaction(s, work, storage, task, action, names, summary, deadline)
     except (ValueError, KeyError, TypeError, IndexError) as exc:
-        s.pop("candidate", None)
+        was_lint = s.pop("lint_retry", None)
+        candidate = s.pop("candidate", None)
+        if (
+            candidate
+            and verse
+            and not was_lint
+            and s.get("checks")
+            and s["checks"][-1]["argv"] == ["just", "check"]
+            and s["checks"][-1]["result"] == "failed"
+        ):
+            target = editor.lint_target(task, str(exc))
+            if target and names == [target[0]] and not s.get("lint_attempted"):
+                s["lint_attempted"] = True
+                s["lint_retry"] = [candidate[2], target, s.get("author")]
         s["failures"] += 1
         previous = (
             git(
@@ -566,7 +606,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
     return True
 
 
-def execute(key, retry_blocked=None):
+def execute(key, retry_blocked=None, repair_sha=None):
     folder = runner.RUNS / key
     storage = folder / "repo"
     with (folder / "lock").open("a") as lock:
@@ -580,6 +620,31 @@ def execute(key, retry_blocked=None):
             or s["history"][-1]["task"] != retry_blocked
         ):
             raise ValueError("Only the last blocked Verse task can be reclaimed")
+        if repair_sha:
+            if not retry_blocked or not s["cfg"].get("use_hybrid"):
+                raise ValueError("Patch recovery requires an explicit hybrid retry")
+            job = next(j for j in s["jobs"] if j["id"] == retry_blocked)
+            failed = next(
+                (e for e in reversed(s["checks"]) if e["action"] in ("step", "done")),
+                None,
+            )
+            if (
+                not failed
+                or failed["task"] != retry_blocked
+                or failed["argv"] != ["just", "check"]
+                or failed["result"] != "failed"
+            ):
+                raise ValueError("Missing failed check")
+            target = editor.lint_target(
+                job, Path(failed["log"]).read_text(errors="replace")
+            )
+            if (
+                not target
+                or hashlib.sha256((folder / "pending.patch").read_bytes()).hexdigest()
+                != repair_sha
+            ):
+                raise ValueError("No matching lint candidate")
+            s["lint_retry"] = [repair_sha, target, s.get("author")]
         if s["status"] == "finished":
             return s
         fingerprint = hashlib.sha256(s["repo"].encode()).hexdigest()
