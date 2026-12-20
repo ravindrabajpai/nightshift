@@ -9,7 +9,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import boards, editor, runner, workers
+from . import boards, editor, hybrid, runner, workers
 from .projects import ROOT, git, inspect
 
 
@@ -19,6 +19,8 @@ def checkpoint(s, status=None):
     s["updated"] = time.time()
     folder = runner.RUNS / s["id"]
     runner.save(folder, s)
+    if s["cfg"].get("use_hybrid"):
+        hybrid.report(s, folder)
     lines = [
         f"Run {s['id']}  {s['status']}",
         s["branch"],
@@ -145,6 +147,10 @@ def status(s):
             "updated",
         )
     } | {
+        "uat": str(runner.RUNS / s["id"] / "UAT.md")
+        if s["cfg"].get("use_hybrid")
+        else None,
+        "frontier": s.get("frontier", []),
         "repository": str(runner.RUNS / s["id"] / "repo"),
         "tasks": [(t["id"], t["state"]) for t in s["jobs"]],
         "blockers": {
@@ -221,6 +227,7 @@ def handover(s, storage):
     job["state"] = "doing" if action in ("claim", "step") else action
     if action == "step":
         job["cursor"] += 1
+    s.pop("candidate", None)
     s["history"].append(s.pop("pending"))
     if action == "blocked":
         job["reason"] = s["feedback"][:500]
@@ -265,6 +272,22 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
     changed = set(git(work, "diff", "--cached", "--name-only", "-z").split("\0")) - {""}
     if not changed or changed - set(names):
         raise ValueError("Empty or out-of-scope candidate")
+    reviewer = None
+    if s["cfg"].get("use_hybrid") and action in ("step", "done"):
+        diff = git(
+            work,
+            "--literal-pathspecs",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+            *[n for n in names if n not in s["protected"]],
+        )
+        if not diff:
+            raise ValueError("No implementation diff to review")
+        reviewer = hybrid.review(s, task, diff, deadline)
     validate_source(s)
     title = task["id"] + ": " + summary
     sha = git(
@@ -286,6 +309,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         "action": action,
         "commit": sha,
         "tree": tree,
+        "reviewer": reviewer,
         "summary": summary,
         "files": sorted(changed),
         "gates": task["checks"],
@@ -352,6 +376,10 @@ def tick(s, folder, storage, work, deadline):
             checkpoint(s, "running")
         return True
 
+    assisted = s["cfg"].get("use_hybrid")
+    if assisted and not s.get("candidate"):
+        hybrid.prepare(s, task, deadline)
+
     def call(prompt, model=None):
         cfg = s["cfg"].copy()
         if model:
@@ -360,7 +388,20 @@ def tick(s, folder, storage, work, deadline):
         if cfg["timeout"] <= 0:
             raise TimeoutError("Build budget reached")
         start = time.monotonic()
-        response = workers.ask(prompt, cfg)
+        response = None
+        if (
+            assisted
+            and model is None
+            and s["failures"]
+            and s["failures"] == cfg["repairs"]
+        ):
+            author, response = hybrid.dispatch(s, task, "repair", prompt, deadline)
+            if response:
+                s["author"] = author
+                cfg["model"] = cfg["hybrid"]["routes"][author]["model"]
+        if not response:
+            s["author"] = None
+            response = workers.ask(prompt, cfg)
         s["attempts"].append(
             {
                 "task": task["id"],
@@ -375,6 +416,7 @@ def tick(s, folder, storage, work, deadline):
     if (
         s["failures"] == s["cfg"]["repairs"]
         and s["feedback"]
+        and not s.get("candidate")
         and s["cfg"].get("escalate")
     ):
         tip = call(
@@ -384,10 +426,37 @@ def tick(s, folder, storage, work, deadline):
         s["feedback"] += "\nDiagnosis: " + tip[:1800]
     names = []
     try:
-        names, summary = editor.propose(work, folder, task, s, call)
+        if s.get("candidate"):
+            names, summary, digest = s["candidate"]
+            payload = (folder / "pending.patch").read_bytes()
+            if hashlib.sha256(payload).hexdigest() != digest:
+                raise hybrid.Deferred(
+                    "Saved candidate changed. Inspect run before resuming."
+                )
+            subprocess.run(["git", "apply", "-"], input=payload, cwd=work, check=True)
+        else:
+            names, summary = editor.propose(work, folder, task, s, call)
+            if assisted:
+                stage(work, names)
+                payload = subprocess.check_output(
+                    [
+                        "git",
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--binary",
+                        "--cached",
+                        "HEAD",
+                    ],
+                    cwd=work,
+                )
+                (folder / "pending.patch").write_bytes(payload)
+                s["candidate"] = [names, summary, hashlib.sha256(payload).hexdigest()]
+                checkpoint(s, "checking")
         action = "step" if task["cursor"] + 1 < len(task["steps"]) else "done"
         transaction(s, work, storage, task, action, names, summary, deadline)
     except (ValueError, KeyError, TypeError, IndexError) as exc:
+        s.pop("candidate", None)
         s["failures"] += 1
         previous = (
             git(
@@ -460,7 +529,7 @@ def execute(key):
                             incomplete = any(t["state"] != "done" for t in s["jobs"])
                             checkpoint(s, "blocked" if incomplete else "finished")
                             return s
-            except (subprocess.TimeoutExpired, TimeoutError) as exc:
+            except (subprocess.TimeoutExpired, TimeoutError, hybrid.Deferred) as exc:
                 s["reason"] = str(exc)[:400] or "Timed out"
                 checkpoint(s, "paused")
                 return s

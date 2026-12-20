@@ -96,3 +96,34 @@ Use trusted repositories. The macOS check sandbox restricts network, home reads 
 The source index stores path and symbol names per tree. Large files, ignored files, hidden paths, suspected credentials and unsupported extensions are skipped. Excerpts are bounded, hashed and deduplicated. Nested instructions and selected local Cargo declarations supplement model input. Passing checks only establishes the behavior those checks cover. Review before integrating changes.
 
 See [plan](PLAN.md), [validation](VALIDATION.md) and [original Mac measurements](LOCAL_AI.md). Run `python3 -m unittest discover -s tests -v` for the offline suite and `python3 scripts/replay_board.py` for a historical Verse board replay.
+
+## Optional subscription-assisted builds
+
+The default build stays local for inference. With `--hybrid`, the runner can send task details, paths, source excerpts, check failures, local instructions and diffs to third-party CLIs. Use only on projects approved for those services. The secret pattern filter is incomplete. The CLIs run in temporary folders with restricted tool settings and inherited account access. Their service settings, retention, web access and billing policies still apply. Disable paid overages with each provider if required. No API key is needed by the harness.
+
+```sh
+./local-ai quotas
+./local-ai server probe
+./local-ai inspect --repo ../verse
+# After configuring the approved scope and checking the local Qwen server
+./local-ai build --repo ../verse --hybrid --trusted-checks --seconds 28800
+```
+
+For a first Verse trial, set `approved = ["ERS-01"]` in [the project profile](profiles/verse.toml) and review any new filenames required under `[create]`. The committed list is empty. An empty selection can finish without implementing anything. Check the actual scheduled tasks. Use the same flag with a generic JSON queue. Include project-specific integration and end-to-end tests in the gates. A reviewer sees the current implementation diff, checks and specification, without generated Verse board changes or a full checkout.
+
+1. A subscription model suggests a plan. The configured fast model (Qwen) writes the first patch and handles ordinary retries. The last repair attempt can use a subscription model. Missing planner or repair capacity falls back to the local worker.
+2. The harness applies scoped edits and runs the project's gates. Each implementation step needs explicit independent approval. A cloud repair author cannot review its own patch. A rejection consumes a repair attempt. A failed reviewer CLI triggers a fresh quota check and another eligible route. Malformed verdicts pause delivery.
+3. If a known reset fits the remaining time budget, the runner polls for review capacity. Otherwise it saves the candidate and pauses. Use `./local-ai resume RUN_ID` to reapply the saved patch and rerun checks. Use `./local-ai status RUN_ID` to inspect the dispatch history and generated `.runs/RUN_ID/UAT.md`. Copy the checklist before recording owner results as checkpoints regenerate it. Inspect blocked and unscheduled work before UAT.
+
+### Subscription policy
+
+Edit [settings.toml](settings.toml) before starting a run. Resumes use the saved settings. The quota command reads account metadata without sending a model prompt. A positive dispatch margin means both the five-hour and weekly windows have room after the guard. Missing or expired readings disable that pool. A provider may report additional limits and restrict actual access.
+
+| Pool | Routes | CLI |
+|---|---|---|
+| codex | GPT 6.2 Sol and GPT 6.2 Astra High | Codex |
+| agy | Gemini Neon High and Gemini Carbon High | Antigravity |
+| agy-opus | Claude Opus 5.5 High | Antigravity third-party allowance |
+| claude | Optional replacement for the Opus route | Signed-in Claude Code |
+
+`target_percent = 80` counts all reported account activity, including other sessions. With `guard_points = 3`, dispatch stops at 77% used in either window. Set individual overrides under `[hybrid.limits]`, for example `codex = 65` or `agy = 0`. Set `poll_seconds = 0` to pause immediately on quota exhaustion. Routes with fewer calls in this run are preferred, then those with more headroom, then role list order. Remove a route from all three lists to disable it. The target is a soft ceiling. Usage updates can lag and individual turns can overshoot. The scheduler does not generate extra work to consume unused quota.

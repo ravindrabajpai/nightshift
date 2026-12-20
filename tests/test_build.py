@@ -272,3 +272,90 @@ class Build(unittest.TestCase):
     def test_cycle(self):
         with self.assertRaisesRegex(ValueError, "cycle"):
             self.start(self.job("A", "ok", ["B"]), self.job("B", "ok", ["A"]))
+
+    def hybrid_run(self):
+        import tomllib
+
+        from localai.projects import ROOT
+
+        policy = tomllib.loads((ROOT / "settings.toml").read_text())["hybrid"]
+        self.cfg.update(use_hybrid=True, hybrid=policy)
+        key = self.start(self.job("A", "ok"))
+        windows = {k: {"used": 10, "reset": 4102444800} for k in ["5h", "weekly"]}
+        snapshot = self.enterContext(
+            patch("localai.quotas.snapshots", return_value={"codex": windows})
+        )
+        invoke = self.enterContext(patch("localai.hybrid.invoke"))
+        ask = self.enterContext(patch("localai.workers.ask", return_value=answer("ok")))
+        return key, snapshot, invoke, ask
+
+    def test_review_resume(self):
+        key, meter, invoke, ask = self.hybrid_run()
+        fresh = meter.return_value
+        meter.return_value = {}
+        s = build.execute(key)
+        self.assertEqual(s["status"], "paused")
+        self.assertFalse(s["history"])
+        invoke.assert_not_called()
+        meter.return_value = fresh
+        invoke.return_value = '{"pass":true,"findings":[]}'
+        s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        self.assertIn("Reviewed by", Path(build.status(s)["uat"]).read_text())
+        ask.assert_called_once()
+        self.assertEqual(meter.call_count, 3)
+
+    def test_review_repair(self):
+        key, meter, invoke, ask = self.hybrid_run()
+        invoke.side_effect = [
+            "tip",
+            '{"pass":false,"findings":["fix this"]}',
+            answer("ok") + " ",
+            '{"pass":true,"findings":[]}',
+        ]
+        s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        self.assertEqual(
+            [e["role"] for e in s["frontier"]], ["plan", "review", "repair", "review"]
+        )
+        self.assertNotEqual(s["author"], s["history"][0]["reviewer"])
+        self.assertIn("tip", ask.call_args.args[0])
+        self.assertIn("fix this", invoke.call_args_list[2].args[1])
+
+    def test_invalid_review(self):
+        key, meter, invoke, ask = self.hybrid_run()
+        invoke.side_effect = ["plan", '{"pass":"true","findings":[]}']
+        s = build.execute(key)
+        self.assertEqual(s["status"], "paused")
+        self.assertFalse(s["history"])
+        (runner.RUNS / key / "pending.patch").write_text("tampered")
+        self.assertIn("changed", build.execute(key)["reason"])
+
+    def test_review_failover(self):
+        key, meter, invoke, ask = self.hybrid_run()
+        invoke.side_effect = [
+            "plan",
+            ValueError("unavailable"),
+            '{"pass":true,"findings":[]}',
+        ]
+        s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        self.assertEqual(meter.call_count, 3)
+        self.assertNotEqual(s["frontier"][1]["route"], s["frontier"][2]["route"])
+
+    def test_review_wait(self):
+        import time
+
+        key, meter, invoke, ask = self.hybrid_run()
+        s = runner.load(key)
+        s["cfg"]["hybrid"]["poll_seconds"] = 0.01
+        runner.save(runner.RUNS / key, s)
+        full = {
+            "codex": {
+                k: {"used": 80, "reset": time.time() + 60} for k in ["5h", "weekly"]
+            }
+        }
+        meter.side_effect = [full, full, meter.return_value]
+        invoke.return_value = '{"pass":true,"findings":[]}'
+        self.assertEqual(build.execute(key)["status"], "finished")
+        ask.assert_called_once()

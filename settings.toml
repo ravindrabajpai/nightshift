@@ -11,3 +11,29 @@ deep = "poolside/Laguna-S-2.1-NVFP4-mlx"
 
 [server]
 command = ["mlx_lm.server", "--host", "127.0.0.1", "--port", "{port}", "--model", "{model}", "--max-tokens", "8192", "--prompt-cache-size", "4"]
+
+# Only active with "build --hybrid". These are total account usage percentages.
+[hybrid]
+target_percent = 80
+guard_points = 3
+poll_seconds = 300
+timeout = 180
+plan = ["sol", "carbon", "neon", "astra", "opus"]
+repair = ["astra", "opus", "neon", "sol", "carbon"]
+review = ["opus", "astra", "neon", "carbon", "sol"]
+
+# Optional overrides in percentage points. Both windows must have room.
+[hybrid.limits]
+# codex = 75
+# agy = 70
+# agy-opus = 60
+# claude = 70
+
+[hybrid.routes]
+sol = { pool = "codex", model = "gpt-6.2-sol" }
+astra = { pool = "codex", model = "gpt-6.2-astra", effort = "high" }
+neon = { pool = "agy", model = "gemini-4-neon-high" }
+carbon = { pool = "agy", model = "gemini-4-carbon-high" }
+opus = { pool = "agy-opus", model = "claude-opus-5-5-high" }
+# To use a separately signed-in Claude Code subscription, replace opus above with
+# opus = { pool = "claude", model = "claude-opus-5-5", effort = "high" }

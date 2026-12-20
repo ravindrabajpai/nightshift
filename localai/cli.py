@@ -6,7 +6,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from . import build, operations
+from . import build, operations, quotas
 from .projects import ROOT, inspect, paths, search
 from .runner import RUNS, execute, load, new_run
 from .workers import ask
@@ -27,6 +27,10 @@ def run():
     lookup.add_argument("term")
     lookup.add_argument("--repo", type=Path, default=Path.cwd())
     operations.register(sub)
+    usage = sub.add_parser(
+        "quotas", help="Check CLI subscription headroom without model turns"
+    )
+    usage.add_argument("--settings", type=Path, default=ROOT / "settings.toml")
     for action in (
         "inspect",
         "ask",
@@ -61,6 +65,11 @@ def run():
         p.add_argument("--endpoint")
         p.add_argument("--search", help="Include bounded read-only evidence from HEAD")
         if action == "build":
+            p.add_argument(
+                "--hybrid",
+                action="store_true",
+                help="Allow frontier CLIs to receive step context and diffs",
+            )
             p.add_argument("--queue", type=Path)
             p.add_argument("--seconds", type=int, default=3600)
             p.add_argument(
@@ -77,6 +86,10 @@ def run():
                 help="One trusted command, split into arguments without a shell",
             )
     a = parser.parse_args()
+    if a.action == "quotas":
+        policy = tomllib.loads(a.settings.read_text())["hybrid"]
+        print(json.dumps(quotas.report(policy), indent=2))
+        return 0
     if a.action == "server":
         return operations.server(a)
     if a.action in ("status", "resume", "pause", "watch", "diff"):
@@ -143,6 +156,13 @@ def run():
         return 0
     check = shlex.split(a.check) if a.check else []
     if a.action == "build":
+        cfg["use_hybrid"] = a.hybrid
+        if a.hybrid:
+            if "hybrid" not in cfg:
+                parser.error("Missing [hybrid] policy")
+            quotas.validate(cfg["hybrid"])
+            if not a.model:
+                cfg["model"] = cfg["models"]["fast"]
         key = build.start(
             repo,
             objective,

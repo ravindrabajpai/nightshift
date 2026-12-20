@@ -162,6 +162,8 @@ def propose(repo, cache, task, state, call):
         previous_steps = [
             e["summary"] for e in state["history"][-4:] if e["task"] == task["id"]
         ]
+        if state.get("advice"):
+            data["advisory_plan"] = state["advice"]
         if previous_steps:
             data["prior_steps"] = previous_steps
         data.update(

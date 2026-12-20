@@ -44,3 +44,11 @@ The autonomous command is `./local-ai build --repo ../verse`. See [usage and tru
 | 11 | Two workers and five historical excerpt cases with three trials each, plus board and failure-injection tests | Excerpt checks are a first screen. Require full held-out tasks and clean project checks before enabling live pushes. |
 
 The first release boundary is local branch creation. The runner does not interpret a prompt as permission to publish externally. The original switcher remains outside version control.
+
+## Phase 12 · Subscription-assisted execution
+
+Implemented opt-in provider routing, shared window budgets, Qwen-first editing, independent review, retry after a quota reset, durable candidate recovery and a UAT checklist. Live metadata probes and offline tests cover separate parts of the path. Cloud generation and sustained autonomous use remain unqualified.
+
+1. Exercise each enabled CLI with a non-sensitive fixture and check the selected model, response format, account usage and billing mode.
+2. Pilot ERS-01 alone on a private branch. Verify the fictional inputs, browser flows, absence of decision writes and model calls in the feature, removal, documentation and clean gates. Compare elapsed time, repairs and reviewer findings with a local-only run.
+3. Expand to a dependency chain after inspecting the pilot. Validate interruption, long builds, quota resets, project-specific E2E checks, blocker recovery and handoff completeness before unattended backlog use. Keep publication and UAT under owner control.
