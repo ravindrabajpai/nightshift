@@ -205,6 +205,23 @@ def insert(page, marker, text):
     return page.replace(marker, marker + "\n        " + text, 1)
 
 
+def relink(repo, key):
+    """Point other documentation pages at a task that moved to the archive."""
+    changed = []
+    for path in sorted((repo / "docs").glob("*.html")):
+        name = "docs/" + path.name
+        if name in BOARD_FILES or path.is_symlink():
+            continue
+        old = path.read_bytes()
+        new = old.replace(
+            f'build.html#{key}"'.encode(), f'done.html#{key}"'.encode()
+        )
+        if new != old:
+            path.write_bytes(new)
+            changed.append(name)
+    return changed
+
+
 def transition(repo, key, action, detail):
     build, done = [repo / p for p in BOARD_FILES[:2]]
     b, d = build.read_text(), done.read_text()
@@ -299,3 +316,4 @@ def transition(repo, key, action, detail):
         d = insert(d, '<div id="handoff-archive">', moved)
     build.write_text(b)
     done.write_text(d)
+    return relink(repo, key) if action == "done" else []

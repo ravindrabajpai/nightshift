@@ -125,15 +125,16 @@ def choose(policy, role, windows, events, exclude):
 
 
 def dispatch(s, task, role, prompt, deadline, exclude=None):
-    if context.KEY.search(prompt) or len(prompt) > 105000:
+    if context.KEY.search(prompt) or len(prompt) > editor.FRONTIER[0]:
         if role != "review":
             return None, None  # Optional help. The local worker continues.
         raise Deferred("Sensitive or oversized prompt withheld")
     policy = s["cfg"]["hybrid"]
     events = s.setdefault("frontier", [])
-    blocked = {exclude}
-    if exclude:
-        author = policy["routes"][exclude]
+    authors = exclude if isinstance(exclude, list) else [exclude]
+    blocked = set(authors)
+    for name in filter(None, authors):
+        author = policy["routes"][name]
         group = author.get("review_group")
         blocked.update(
             k
@@ -146,9 +147,11 @@ def dispatch(s, task, role, prompt, deadline, exclude=None):
             return attempt(s, task, role, prompt, deadline, blocked, policy, events)
         except RouteFailed as exc:
             blocked.add(str(exc))
-            if role != "review":
+            if role == "plan":
                 return None, None
             if not set(policy[role]) - blocked:
+                if role == "repair":
+                    return None, None
                 raise Deferred("Review unavailable. Check CLI access.") from exc
         except Waiting as wait:
             folder = runner.RUNS / s["id"]
@@ -242,7 +245,11 @@ def attempt(s, task, role, prompt, deadline, blocked, policy, events):
         }
         events.append(event)
         runner.save(runner.RUNS / s["id"], s)
-        timeout = min(policy["timeout"], deadline - time.monotonic())
+        # Writing a whole patch takes longer than a plan or a verdict.
+        allowed = (
+            policy.get("repair_timeout", 600) if role == "repair" else policy["timeout"]
+        )
+        timeout = min(allowed, deadline - time.monotonic())
         if timeout <= 0:
             raise TimeoutError("Budget exhausted")
         try:
@@ -261,6 +268,8 @@ def attempt(s, task, role, prompt, deadline, blocked, policy, events):
         ) as exc:
             event["result"] = "failed"
             raise RouteFailed(name) from exc
+        finally:
+            event["seconds"] = round(time.time() - event["at"], 2)
         event["result"] = "received"
         return name, answer
 
@@ -298,7 +307,9 @@ only. Return JSON only {"pass":true,"findings":[]} or {"pass":false,"findings":[
             "diff": diff,
         }
     )
-    name, answer = dispatch(s, task, "review", prompt, deadline, s.get("author"))
+    # Nobody who wrote any part of this patch may review it.
+    authors = [s.get("author"), *(s["kept"]["authors"] if s.get("kept") else [])]
+    name, answer = dispatch(s, task, "review", prompt, deadline, authors)
     try:
         result = editor.parse(answer)
         if type(result["pass"]) != bool or not isinstance(result["findings"], list):

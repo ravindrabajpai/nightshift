@@ -260,6 +260,8 @@ def validate(policy):
         raise ValueError("Expected a nonnegative polling interval")
     if not policy["review"] or not 0 < policy["timeout"] <= 3600:
         raise ValueError("Provide reviewers and a positive timeout up to 3600 seconds")
+    if not 0 < policy.get("repair_timeout", 600) <= 3600:
+        raise ValueError("Repair timeout must be positive and up to 3600 seconds")
     for name in policy["plan"] + policy["repair"] + policy["review"]:
         route = policy["routes"][name]
         if route["pool"] not in (*PROVIDERS, "agy-opus") or not route["model"]:

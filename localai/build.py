@@ -234,6 +234,8 @@ def handover(s, storage):
         job["cursor"] += 1
     s.pop("candidate", None)
     s.pop("lint_attempted", None)
+    if action in ("step", "done"):
+        s.pop("kept", None)
     s["history"].append(s.pop("pending"))
     if action == "blocked":
         job["reason"] = s["feedback"][:500]
@@ -291,6 +293,10 @@ def run_check(s, work, task, action, argv, tree, deadline):
             if re.search(r"FAIL|AssertionError|Error:|× |❯ .*:\d+", line)
         ]
         detail = "\n".join(failures[:6])[:900] + "\n" + clean[-1300:]
+        # Playwright explains its first failure in a numbered block.
+        report = re.search(r"^ +1\) \S+:\d+:\d+ .*", clean, re.M | re.S)
+        if report:
+            detail = report[0][:2400]
         if context.KEY.search(detail):
             detail = "Possible sensitive content. Inspect the private log."
         if attempt >= retries:
@@ -308,9 +314,10 @@ def run_check(s, work, task, action, argv, tree, deadline):
 
 def transaction(s, work, storage, task, action, names, summary, deadline):
     verse = s["profile"] == "verse"
+    authored = [n for n in names if n not in s["protected"]]
     if verse:
-        boards.transition(work, task["id"], action, summary)
-        names = names + boards.BOARD_FILES
+        linked = boards.transition(work, task["id"], action, summary)
+        names = names + [n for n in linked if n not in names] + boards.BOARD_FILES
     tree = stage(work, names if not verse else names[:-1])
     if verse and action in ("step", "done"):
         real = git(
@@ -322,7 +329,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
             "--ignore-blank-lines",
             "HEAD",
             "--",
-            *[n for n in names if n not in s["protected"]],
+            *authored,
         )
         if not real:
             raise ValueError("Only blank lines changed. Implement the current step.")
@@ -357,7 +364,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
             "--no-textconv",
             "HEAD",
             "--",
-            *[n for n in names if n not in s["protected"]],
+            *authored,
         )
         if not diff:
             raise ValueError("No implementation diff to review")
@@ -389,6 +396,31 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         "gates": gates,
     }
     checkpoint(s, "delivering")
+
+
+def correction(base):
+    return (
+        "An earlier patch for this step is already applied in the supplied files. "
+        "Keep it and return only the edits that fix this problem: " + base["error"]
+    )
+
+
+def apply_base(folder, work, base):
+    """Apply the kept patch and return where each of its changes starts."""
+    payload = (folder / "base.patch").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != base["digest"]:
+        raise hybrid.Deferred("Kept patch changed. Inspect run before resuming.")
+    subprocess.run(
+        ["git", "apply", "--index", "-"], input=payload, cwd=work, check=True
+    )
+    focus, name = [], None
+    for line in git(work, "diff", "--cached", "--no-ext-diff", "-U0", "HEAD").split("\n"):
+        if line.startswith("+++ b/"):
+            name = line[6:]
+        elif name and (hunk := re.match(r"@@ -\S+ \+(\d+)", line)):
+            focus.append((name, max(1, int(hunk[1]) - 10)))
+            name = None
+    return focus
 
 
 def tick(s, folder, storage, work, deadline, retry=None):
@@ -449,6 +481,9 @@ def tick(s, folder, storage, work, deadline, retry=None):
     task.setdefault("cursor", 0)
     if task["id"] != s.get("active"):
         s.update(active=task["id"], feedback="", last_answer=None, failures=0)
+        s.pop("kept", None)
+    if task["state"] == "doing" and s.get("reuse"):
+        s["candidate"], s["author"] = s.pop("reuse")
     checkpoint(s, "running")
     if task["state"] == "todo":
         if verse:
@@ -477,8 +512,15 @@ def tick(s, folder, storage, work, deadline, retry=None):
         return True
 
     assisted = s["cfg"].get("use_hybrid")
-    if assisted and not s.get("candidate") and not s.get("lint_retry"):
+    base = s.get("kept")
+    if base and not s["feedback"]:
+        s["feedback"] = correction(base)
+    if assisted and not (s.get("candidate") or s.get("lint_retry") or base):
         hybrid.prepare(s, task, deadline)
+
+    subscribed = (
+        assisted and s["failures"] and s["failures"] == s["cfg"]["repairs"]
+    )
 
     def call(prompt, model=None):
         cfg = s["cfg"].copy()
@@ -489,12 +531,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
             raise TimeoutError("Build budget reached")
         start = time.monotonic()
         response = None
-        if (
-            assisted
-            and model is None
-            and s["failures"]
-            and s["failures"] == cfg["repairs"]
-        ):
+        if subscribed and model is None:
             author, response = hybrid.dispatch(s, task, "repair", prompt, deadline)
             if response:
                 s["author"] = author
@@ -531,6 +568,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
         s["feedback"] += "\nDiagnosis: " + tip[:1800]
     names = []
     fixing_lint = bool(s.get("lint_retry"))
+    seen = len(s.get("checks", [])), len(s.get("frontier", []))
     try:
         if s.get("candidate"):
             names, summary, digest = s["candidate"]
@@ -567,7 +605,18 @@ def tick(s, folder, storage, work, deadline, retry=None):
                 s["author"] = author
                 s.pop("lint_retry")
             else:
-                names, summary = editor.propose(work, folder, task, s, call)
+                focus = apply_base(folder, work, base) if base else []
+                names, summary = editor.propose(
+                    work,
+                    folder,
+                    task,
+                    s,
+                    call,
+                    editor.FRONTIER if subscribed else editor.LOCAL,
+                    focus,
+                )
+                if base:
+                    names = sorted({*names, *base["names"]})
             if assisted:
                 stage(work, names)
                 payload = subprocess.check_output(
@@ -604,6 +653,23 @@ def tick(s, folder, storage, work, deadline, retry=None):
                 s["lint_retry"] = [candidate[2], target, s.get("author")]
         if not fixing_lint:
             s["failures"] += 1
+        checks, calls = s.get("checks", [])[seen[0] :], s.get("frontier", [])[seen[1] :]
+        judged = (checks and checks[-1]["result"] == "failed") or (
+            calls and calls[-1]["result"] == "rejected"
+        )
+        if verse and candidate and judged and s.get("author"):
+            payload = (folder / "pending.patch").read_bytes()
+            (folder / "base.patch").write_bytes(payload)
+            s["kept"] = {
+                "names": candidate[0],
+                "digest": candidate[2],
+                "authors": [s["author"], *(base["authors"] if base else [])],
+                "error": str(exc)[:2800],
+            }
+            s["feedback"] = correction(s["kept"])
+            s["attempts"][-1]["failure"] = str(exc)[:140]
+            checkpoint(s, "repair")
+            return True
         previous = (
             git(
                 work,
@@ -624,7 +690,13 @@ def tick(s, folder, storage, work, deadline, retry=None):
             "for this step again, with the problem fixed, not only a correction. "
             + str(exc)[:2800]
         )
-        if previous:
+        if base:
+            s["feedback"] = (
+                correction(base)
+                + "\nThe last correction was discarded: "
+                + str(exc)[:1200]
+            )
+        elif previous:
             s["feedback"] += "\nFailed change for reference only:\n" + previous[:3500]
         if s["attempts"]:
             s["attempts"][-1]["failure"] = str(exc)[:140]
@@ -632,7 +704,35 @@ def tick(s, folder, storage, work, deadline, retry=None):
     return True
 
 
-def execute(key, retry_blocked=None, repair_sha=None):
+def reusable(s, folder, key, digest):
+    """Queue the retained patch again. It repeats every check and the review."""
+    if not key or not s["cfg"].get("use_hybrid"):
+        raise ValueError("Patch reuse requires an explicit hybrid retry")
+    payload = (folder / "pending.patch").read_bytes()
+    if hashlib.sha256(payload).hexdigest() != digest:
+        raise ValueError("No matching saved patch")
+    task = next(j for j in s["jobs"] if j["id"] == key)
+    names = subprocess.run(
+        ["git", "apply", "--numstat", "-z", "-"],
+        input=payload,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout.decode()
+    names = [row.split("\t", 2)[2] for row in names.split("\0") if row]
+    if not names or any(
+        n in s["protected"]
+        or not (
+            n in task["create"]
+            or any(n == p or n.startswith(p.rstrip("/") + "/") for p in task["files"])
+        )
+        for n in names
+    ):
+        raise ValueError("Saved patch is outside the task scope")
+    summary = task["steps"][task["cursor"]] if task["steps"] else task["id"]
+    return [[names, summary, digest], s.get("author")]
+
+
+def execute(key, retry_blocked=None, repair_sha=None, reuse_sha=None):
     folder = runner.RUNS / key
     storage = folder / "repo"
     with (folder / "lock").open("a") as lock:
@@ -671,6 +771,10 @@ def execute(key, retry_blocked=None, repair_sha=None):
             ):
                 raise ValueError("No matching lint candidate")
             s["lint_retry"] = [repair_sha, target, s.get("author")]
+        if reuse_sha:
+            if repair_sha:
+                raise ValueError("Choose one patch recovery option")
+            s["reuse"] = reusable(s, folder, retry_blocked, reuse_sha)
         if s["status"] == "finished":
             return s
         fingerprint = hashlib.sha256(s["repo"].encode()).hexdigest()

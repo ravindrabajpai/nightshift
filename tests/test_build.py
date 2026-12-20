@@ -192,7 +192,7 @@ class Build(unittest.TestCase):
 
     def verse_board(self, code="value.py"):
         docs = self.repo / "docs"
-        docs.mkdir()
+        docs.mkdir(exist_ok=True)
         (self.repo / "tools").mkdir()
         (self.repo / "tools/handoff.py").write_text("print('fixture')")
         row = {
@@ -609,7 +609,7 @@ class Build(unittest.TestCase):
 
         key, _, invoke, _ = self.hybrid_run()
         state = runner.load(key)
-        for prompt in ("sk-" + "a1" * 12, "x" * 105001):
+        for prompt in ("sk-" + "a1" * 12, "x" * 220001):
             for role in ("plan", "repair"):
                 self.assertEqual(
                     hybrid.dispatch(
@@ -788,3 +788,170 @@ class Build(unittest.TestCase):
         self.assertEqual(s["status"], "finished")
         self.assertEqual(s["failures"], 0)
         self.assertFalse([a for a in s["attempts"] if a.get("failure")])
+
+    def test_repeated_read_is_answered_not_failed(self):
+        key = self.start(self.job("A", "ok"))
+        read = json.dumps({"read": [{"path": "value.py", "start": 1}]})
+        with patch(
+            "localai.workers.ask", side_effect=[read, read, read, answer("ok")]
+        ) as ask:
+            s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        self.assertFalse([a for a in s["attempts"] if a.get("failure")])
+        self.assertIn("already in files above", ask.call_args.args[0])
+
+    def test_subscription_models_see_more_source(self):
+        names = [f"big{i}.py" for i in range(6)]
+        for name in names:
+            (self.repo / name).write_text(f"# {name}\n" + ("x" * 99 + "\n") * 140)
+        git(self.repo, "add", ".")
+        git(
+            self.repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "big",
+        )
+        cache = self.root / "cache"
+        cache.mkdir()
+        task = self.job("A", "ok") | {"steps": [], "create": [], "cursor": 0}
+        task["files"] = names + ["value.py"]
+        state = {
+            "protected": [],
+            "history": [],
+            "feedback": "",
+            "objective": "build",
+        }
+
+        def shown(sizes):
+            read = [{"path": n, "start": 1} for n in names]
+            replies = [{"read": read[:4]}, {"read": read[2:]}, {"read": read[:2]}]
+            prompts = []
+
+            def call(prompt):
+                prompts.append(prompt)
+                if replies:
+                    return json.dumps(replies.pop(0))
+                return answer("ok").replace("value.py", names[0])
+
+            editor.propose(self.repo, cache, task, state, call, sizes)
+            git(self.repo, "checkout", "-q", "--", names[0])
+            state["last_answer"] = None
+            return sum(f"1|# {n}" in prompts[-1] for n in names)
+
+        self.assertLess(shown(editor.LOCAL), 6)
+        self.assertEqual(shown(editor.FRONTIER), 6)
+
+    def test_failed_repair_tries_another_subscription(self):
+        key, _, invoke, ask = self.hybrid_run()
+        ask.return_value = answer("wrong")
+        invoke.side_effect = [
+            "plan",
+            ValueError("timed out"),
+            answer("ok"),
+            '{"pass":true,"findings":[]}',
+        ]
+        s = build.execute(key)
+        self.assertEqual(s["status"], "finished")
+        ask.assert_called_once()
+        repairs = [e for e in s["frontier"] if e["role"] == "repair"]
+        self.assertEqual([e["result"] for e in repairs], ["failed", "received"])
+        self.assertNotEqual(repairs[0]["route"], repairs[1]["route"])
+        self.assertTrue(all("seconds" in e for e in s["frontier"]))
+        self.assertGreater(invoke.call_args_list[1].args[2], 180)
+        self.assertLessEqual(invoke.call_args_list[3].args[2], 180)
+
+    def test_done_task_links_move_and_patch_is_reused(self):
+        import hashlib
+
+        (self.repo / "docs").mkdir()
+        page = self.repo / "docs/guide.html"
+        page.write_text('<a href="build.html#PB-1">task</a> <a href="build.html#PB-10">x</a>')
+        self.verse_board()
+        key, _, invoke, ask = self.hybrid_run(profile="verse")
+        ask.side_effect = [answer("ok"), answer("ok") + " ", answer("ok")]
+        invoke.side_effect = ["plan", answer("good")]
+        with patch.object(build, "check", side_effect=lambda w, argv, *a, **k: (
+            int(argv[1] == "check" and "good" in (w / "value.py").read_text()
+                or "ok" in (w / "value.py").read_text()), "failed"
+        )):
+            self.assertEqual(build.execute(key)["status"], "blocked")
+        folder = runner.RUNS / key
+        digest = hashlib.sha256((folder / "pending.patch").read_bytes()).hexdigest()
+        with self.assertRaises(ValueError):
+            build.execute(key, retry_blocked="PB-1", reuse_sha="0" * 64)
+        with self.assertRaises(ValueError):
+            build.execute(key, reuse_sha=digest)
+        asked = ask.call_count
+        author = runner.load(key)["author"]
+        invoke.side_effect = ['{"pass":true,"findings":[]}']
+        with patch.object(build, "check", return_value=(0, "")):
+            s = build.execute(key, retry_blocked="PB-1", reuse_sha=digest)
+        self.assertEqual(s["status"], "finished")
+        self.assertEqual(ask.call_count, asked)
+        self.assertNotEqual(s["history"][-1]["reviewer"], author)
+        self.assertNotIn("guide.html", invoke.call_args.args[1])
+        self.assertEqual(
+            git(folder / "repo", "show", s["head"] + ":docs/guide.html"),
+            '<a href="done.html#PB-1">task</a> <a href="build.html#PB-10">x</a>',
+        )
+        self.assertEqual(
+            git(folder / "repo", "show", s["head"] + ":value.py"), "good"
+        )
+
+    def test_good_patch_is_corrected_not_rewritten(self):
+        (self.repo / "value.py").write_text("bad\n" + "# keep\n" * 20)
+        self.verse_board()
+        key, meter, invoke, ask = self.hybrid_run(profile="verse")
+        meter.return_value["claude"] = meter.return_value["codex"]
+        big = json.dumps(
+            {
+                "summary": "big",
+                "edits": [
+                    dict(path="value.py", start=1, end=1, text="good"),
+                    dict(path="value.py", start=22, end=21, text="typo"),
+                ],
+            }
+        )
+        fix = json.dumps(
+            {
+                "summary": "fix",
+                "edits": [dict(path="value.py", start=22, end=22, text="fixed")],
+            }
+        )
+        # Local model fails twice, the subscription patch fails its browser test.
+        ask.side_effect = [answer("a"), answer("b"), fix]
+        approve = '{"pass":true,"findings":[]}'
+        invoke.side_effect = ["plan", big]
+
+        def gate(work, argv, limit, trusted, log=None):
+            text = (work / "value.py").read_text()
+            broken = argv[1] == "e2e" and "typo" in text
+            return int(text[0] in "ab" and text[:3] != "bad" or broken), (
+                "noise\n  1) e2e/a.e2e.ts:85:1 › preview\n    Error: wrong locator\n"
+            )
+
+        s = runner.load(key)
+        s["cfg"]["repairs"] = 2
+        runner.save(runner.RUNS / key, s)
+        with patch.object(build, "check", side_effect=gate):
+            s = build.execute(key)
+            self.assertEqual(s["status"], "blocked")
+            author = s["kept"]["authors"][0]
+            invoke.side_effect = [approve]
+            s = build.execute(key, retry_blocked="PB-1")
+        self.assertEqual(s["status"], "finished")
+        prompt = ask.call_args.args[0]
+        self.assertIn("already applied in the supplied files", prompt)
+        self.assertIn("wrong locator", prompt)
+        self.assertNotIn("noise", prompt)
+        self.assertIn("22|typo", prompt)
+        text = git(runner.RUNS / key / "repo", "show", s["head"] + ":value.py")
+        self.assertTrue(text.startswith("good") and text.endswith("fixed"))
+        # The fix came from the local model, but the first author still cannot review.
+        group = lambda r: s["cfg"]["hybrid"]["routes"][r]["model"]
+        self.assertNotEqual(group(author), group(s["history"][-1]["reviewer"]))
+        self.assertNotIn("kept", s)

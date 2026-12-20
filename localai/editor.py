@@ -23,6 +23,9 @@ Do not weaken checks or change unrelated behavior. Do not invent results.
 
 # Extra source requests allowed in one attempt, before the reply that must hold edits.
 READS = 4
+# Prompt and requested source sizes in characters. Subscription models can take more.
+LOCAL = (105000, 46000)
+FRONTIER = (220000, 130000)
 
 
 def numbered(data):
@@ -155,7 +158,7 @@ def apply(repo, evidence, edits, create):
     return [str(p.relative_to(repo)) for p in updates]
 
 
-def propose(repo, cache, task, state, call):
+def propose(repo, cache, task, state, call, sizes=LOCAL, focus=()):
     mapping = context.index(repo, cache)
     goal = task["goal"]
     step = task["steps"][task["cursor"]] if task["steps"] else goal
@@ -169,7 +172,8 @@ def propose(repo, cache, task, state, call):
     if set(task["create"]) & protected:
         raise PermissionError("Protected creation path")
     # Files being edited stay visible. Later requests follow, newest first.
-    pinned, asked = extra, []
+    pinned = [*focus, *(r for r in extra if r not in focus)]
+    asked, note = [], ""
     for turn in range(READS + 1):
         extra = pinned + [r for r in asked if r not in pinned]
         data = context.evidence(
@@ -178,6 +182,7 @@ def propose(repo, cache, task, state, call):
             step + " " + goal + " " + state["feedback"],
             task["files"],
             extra,
+            sizes[1],
         )
         data["files"] = [f for f in data["files"] if f["path"] not in protected]
         for f in data["files"]:
@@ -233,13 +238,10 @@ Return raw JSON only, no commands or commentary.
             if left
             else "\nNo more reads are allowed. Return the edits now from the supplied source."
         )
-        if len(prompt) > 105000:
+        prompt += note
+        if len(prompt) > sizes[0]:
             raise ValueError("Prompt exceeds budget")
         response = call(prompt)
-        digest = hashlib.sha256(response.encode()).hexdigest()
-        if digest == state.get("last_answer"):
-            raise ValueError("Repeated identical proposal. Change the approach.")
-        state["last_answer"] = digest
         result = parse(response)
         if "decision" in result:
             raise PermissionError(str(result["decision"])[:300])
@@ -249,7 +251,14 @@ Return raw JSON only, no commands or commentary.
             if not requested or all(
                 r in shown and r in extra for r in requested
             ):
-                raise ValueError("Repeated read")
+                if not requested or not left:
+                    raise ValueError("Repeated read")
+                note = (
+                    "\nYou asked for "
+                    + ", ".join(f"{name} from line {start}" for name, start in requested)
+                    + ". That source is already in files above. Return the edits now."
+                )
+                continue
             if state.get("profile") == "verse" and any(
                 name not in data["paths"]
                 and name not in [f["path"] for f in data["files"]]
@@ -261,6 +270,10 @@ Return raw JSON only, no commands or commentary.
                 continue
             asked = requested + [r for r in asked if r not in requested]
             continue
+        digest = hashlib.sha256(response.encode()).hexdigest()
+        if digest == state.get("last_answer"):
+            raise ValueError("Repeated identical proposal. Change the approach.")
+        state["last_answer"] = digest
         if not isinstance(result.get("summary"), str) or not result["summary"].strip():
             raise ValueError("Include a concise summary")
         try:

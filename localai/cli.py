@@ -48,6 +48,11 @@ def run():
             if action == "resume":
                 p.add_argument("--retry-blocked", metavar="TASK")
                 p.add_argument("--repair-patch", metavar="SHA256")
+                p.add_argument(
+                    "--reuse-patch",
+                    metavar="SHA256",
+                    help="Check and review the retained patch again",
+                )
             continue
         p.add_argument("--repo", type=Path, default=Path.cwd())
         if action != "ask":
@@ -118,7 +123,10 @@ def run():
                 return operations.watch(a.id)
             if a.action == "resume":
                 state = build.execute(
-                    a.id, retry_blocked=a.retry_blocked, repair_sha=a.repair_patch
+                    a.id,
+                    retry_blocked=a.retry_blocked,
+                    repair_sha=a.repair_patch,
+                    reuse_sha=a.reuse_patch,
                 )
             print(json.dumps(build.status(state), indent=2))
             return int(state["status"] not in ("finished", "running", "created"))

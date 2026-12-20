@@ -18,6 +18,7 @@ target_percent = 80
 guard_points = 3
 poll_seconds = 300
 timeout = 180
+repair_timeout = 600
 plan = ["sol", "carbon", "neon", "astra", "opus", "opus-pro"]
 repair = ["astra", "opus", "opus-pro", "neon", "sol", "carbon"]
 review = ["opus", "opus-pro", "astra", "neon", "carbon", "sol"]

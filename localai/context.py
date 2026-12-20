@@ -123,7 +123,7 @@ def rank(mapping, query):
     return sorted(mapping, key=lambda n: (-score(n), n))
 
 
-def evidence(repo, mapping, query, scope, extra):
+def evidence(repo, mapping, query, scope, extra, room=46000):
     allowed = [
         n
         for n in mapping
@@ -157,7 +157,7 @@ def evidence(repo, mapping, query, scope, extra):
             item["text"] = item["text"][: end or cap]
         size = sum(len(x["text"]) for x in excerpts)
         # Requested excerpts may use more space than automatic suggestions.
-        limit = 46000 if (name, start) in extra else 36000
+        limit = room if (name, start) in extra else 36000
         if excerpts and size + len(item["text"]) > limit:
             continue
         excerpts.append(item)
