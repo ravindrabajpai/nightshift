@@ -1,0 +1,219 @@
+"""Scheduling and Verse HTML transitions. No model controls board state."""
+
+import json
+import re
+import tomllib
+from datetime import datetime
+from html import escape
+
+from .projects import ROOT, Board, select
+
+VERSE_GATES = [["just", "gen-ui-docs"], ["just", "check"], ["just", "test"]]
+BOARD_FILES = ["docs/build.html", "docs/done.html", "docs/generated-data.js"]
+
+
+def next_job(jobs):
+    done = {t["id"] for t in jobs if t["state"] == "done"}
+    active = [t for t in jobs if t["state"] == "doing"]
+    if len(active) > 1:
+        raise ValueError("Ambiguous task ownership")
+    for task in active or jobs:
+        if task["state"] in ("todo", "doing") and set(task["deps"]) <= done:
+            return task
+
+
+def generic(queue, objective, files, check):
+    rows = (
+        queue
+        if queue is not None
+        else [{"id": "TASK-1", "goal": objective, "files": files}]
+    )
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Expected a JSON array of tasks")
+    jobs = []
+    for row in rows:
+        key = row["id"]
+        gates = row.get("checks") or ([check] if check else [])
+        if not gates or not all(
+            isinstance(g, list) and g and all(isinstance(a, str) for a in g)
+            for g in gates
+        ):
+            raise ValueError(
+                "Supply --check or a list of check argument arrays for each task"
+            )
+        if not re.fullmatch("[A-Za-z0-9_-]+", key) or not row["goal"].strip():
+            raise ValueError("Invalid task ID or goal")
+        for field in ("files", "deps", "steps", "create"):
+            entries = row.get(field, [])
+            if not isinstance(entries, list) or any(
+                not isinstance(e, str) or not e.strip() for e in entries
+            ):
+                raise ValueError("Expected nonempty strings in " + field)
+        jobs.append(
+            {
+                "id": key,
+                "goal": row["goal"],
+                "deps": row.get("deps", []),
+                "files": row.get("files", []),
+                "checks": gates,
+                "state": "todo",
+                "steps": row.get("steps", []),
+                "create": row.get("create", []),
+            }
+        )
+    keys = {t["id"] for t in jobs}
+    if len(keys) != len(jobs) or any(set(t["deps"]) - keys for t in jobs):
+        raise ValueError("Duplicate task or unknown dependency")
+    remaining = {t["id"]: set(t["deps"]) for t in jobs}
+    while remaining:
+        ready = {k for k, v in remaining.items() if not v}
+        if not ready:
+            raise ValueError("Dependency cycle")
+        remaining = {k: v - ready for k, v in remaining.items() if k not in ready}
+    return jobs
+
+
+def verse(repo, policy=None):
+    if policy is None:
+        policy = tomllib.loads((ROOT / "profiles/verse.toml").read_text())
+    board, archive = [Board((repo / p).read_text()).blocks for p in BOARD_FILES[:2]]
+    tasks = json.loads(board["tasks"])
+    done = {t["id"] for t in json.loads(archive["tasks-done"]) if t["state"] == "done"}
+    key, reason = select(tasks, done, policy, [])
+    if not key:
+        return None, reason
+    row = next(t for t in tasks if t["id"] == key)
+    if row["state"] == "doing" and row["agent"] != "local-ai":
+        return None, "active task belongs to another agent"
+    note = " ".join(board["latest"].split())
+    if re.search(r"\bDraft\b", board[key], re.IGNORECASE) or re.search(
+        r"no task|none until the owner|do not claim|wait for the owner",
+        note,
+        re.IGNORECASE,
+    ):
+        return None, "owner decision required"
+    if not re.fullmatch("[A-Za-z0-9_-]+", key) or not row["code"]:
+        raise ValueError("Expected a scoped Verse task")
+    open_steps = re.findall(r"☐\s*\d+[.)]?\s*([^☐☑·]+)", board[key])
+    scope = row["code"] + policy.get("extra_files", {}).get(key, [])
+    return {
+        "id": key,
+        "goal": board[key],
+        "files": scope,
+        "deps": [],
+        "state": row["state"],
+        "checks": VERSE_GATES,
+        "steps": policy.get("steps", {}).get(key, [s.strip() for s in open_steps]),
+        "create": policy.get("create", {}).get(key, []),
+        "rules": board["section-agent-rules"],
+        "handoff": note,
+    }, reason
+
+
+def put_rows(page, name, rows):
+    pattern = r'(<script\b[^>]*\bid="' + name + r'"[^>]*>).*?(</script>)'
+    body = ",\n".join(
+        "    " + json.dumps(r, ensure_ascii=False).replace("</", "<\\/") for r in rows
+    )
+    return re.sub(
+        pattern,
+        lambda m: m[1] + "\n  [\n" + body + "\n  ]\n  " + m[2],
+        page,
+        count=1,
+        flags=re.DOTALL,
+    )
+
+
+def insert(page, marker, text):
+    if page.count(marker) != 1:
+        raise ValueError("Ambiguous board marker " + marker)
+    return page.replace(marker, marker + "\n        " + text, 1)
+
+
+def transition(repo, key, action, detail):
+    build, done = [repo / p for p in BOARD_FILES[:2]]
+    b, d = build.read_text(), done.read_text()
+    rows = json.loads(Board(b).blocks["tasks"])
+    row = next(t for t in rows if t["id"] == key)
+    if action == "claim":
+        if row["state"] != "todo":
+            raise ValueError("Expected unclaimed task")
+    elif row["state"] != "doing" or row["agent"] != "local-ai":
+        raise ValueError("Task ownership changed")
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    row.update(
+        state={"claim": "doing", "step": "doing", "blocked": "blocked", "done": "done"}[
+            action
+        ],
+        agent="local-ai",
+        updated=stamp,
+    )
+    match = re.search(
+        r'<details class="spec" id="' + re.escape(key) + r'">.*?</details>',
+        b,
+        re.DOTALL,
+    )
+    if not match:
+        raise ValueError("Missing spec " + key)
+    spec = match[0]
+    message = escape(detail[:600])
+    spec, count = re.subn(
+        r"(<dt>Notes</dt>\s*<dd>)(.*?)(</dd>)",
+        lambda m: m[1] + m[2] + " · " + message + m[3],
+        spec,
+        count=1,
+        flags=re.DOTALL,
+    )
+    if not count:
+        raise ValueError("Missing Notes field")
+    if action in ("step", "done"):
+        spec = spec.replace("☐", "☑", 1)
+        if action == "done" and "☐" in spec:
+            raise ValueError("Unchecked Verse steps remain")
+    if action == "done":
+        rows.remove(row)
+        archived = json.loads(Board(d).blocks["tasks-done"])
+        d = put_rows(d, "tasks-done", [row] + archived)
+        archived_ids = set(re.findall(r'\bid="([^"]+)"', d))
+        spec = re.sub(
+            r'href="#([^"]+)"',
+            lambda x: (
+                x[0]
+                if x[1] in archived_ids or x[1] == key
+                else 'href="build.html#' + x[1] + '"'
+            ),
+            spec,
+        )
+        spec = spec.replace(">Open</span>", ">Done</span>")
+        d = insert(
+            d,
+            '<section id="section-done-specs" class="arch-section section-panel" hidden>',
+            spec,
+        )
+        b = b[: match.start()] + b[match.end() :]
+        b = b.replace('href="#' + key + '"', 'href="done.html#' + key + '"')
+        d = d.replace('href="build.html#' + key + '"', 'href="#' + key + '"')
+    else:
+        b = b[: match.start()] + spec + b[match.end() :]
+    b = put_rows(b, "tasks", rows)
+    note = (
+        f'<article class="handoff"><h4>{stamp} · local-ai · {key}</h4><ul>'
+        f"<li>Did: {message}</li><li>Code state: {action}. Required checks gate this commit.</li>"
+        "<li>Uncommitted work: None in the isolated branch after commit.</li>"
+        f"<li>Resume at: {key if action in ('step', 'claim') else 'next approved task'}.</li>"
+        "<li>Next step: Recheck dependencies and Owner decisions.</li>"
+        "<li>Watch out: Respect outstanding holds.</li></ul></article>"
+    )
+    b = insert(b, '<div id="handoff-log">', note)
+    old = list(re.finditer(r'<article class="handoff">.*?</article>', b, re.DOTALL))[2:]
+    ids = set(re.findall(r'\bid="([^"]+)"', d))
+    for m in reversed(old):
+        b = b[: m.start()] + b[m.end() :]
+        moved = re.sub(
+            r'href="#([^"]+)"',
+            lambda x: x[0] if x[1] in ids else 'href="build.html#' + x[1] + '"',
+            m[0],
+        )
+        d = insert(d, '<div id="handoff-archive">', moved)
+    build.write_text(b)
+    done.write_text(d)

@@ -7,3 +7,5 @@ __pycache__/
 
 # Existing machine-specific launcher
 /scripts/llm-switch.sh
+
+.ruff_cache/

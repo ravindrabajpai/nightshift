@@ -8,3 +8,6 @@ repairs = 2
 [models]
 fast = "mlx-community/Qwen3-Coder-Next-4bit"
 deep = "poolside/Laguna-S-2.1-NVFP4-mlx"
+
+[server]
+command = ["mlx_lm.server", "--host", "127.0.0.1", "--port", "{port}", "--model", "{model}", "--max-tokens", "8192", "--prompt-cache-size", "4"]

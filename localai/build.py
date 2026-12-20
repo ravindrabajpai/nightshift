@@ -1,0 +1,470 @@
+"""Autonomous branch builder with durable per-step verification and delivery."""
+
+import fcntl
+import hashlib
+import json
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from . import boards, editor, runner, workers
+from .projects import ROOT, git, inspect
+
+
+def checkpoint(s, status=None):
+    if status:
+        s["status"] = status
+    s["updated"] = time.time()
+    folder = runner.RUNS / s["id"]
+    runner.save(folder, s)
+    lines = [
+        f"Run {s['id']}  {s['status']}",
+        s["branch"],
+        "Verified head " + s["head"],
+        s["reason"],
+    ]
+    for task in s["jobs"]:
+        lines.append(f"{task['id']}  {task['state']}  {task.get('reason', '')[:300]}")
+    for event in s["history"][-8:]:
+        lines.append(
+            event["commit"][:9] + "  " + event["task"] + "  " + event["summary"]
+        )
+    if s.get("pending"):
+        lines.append("Resume delivery of " + s["pending"]["commit"])
+    if s["feedback"]:
+        lines.append(s["feedback"][:500])
+    (folder / "handoff.txt").write_text("\n".join(lines) + "\n")
+
+
+def start(
+    repo,
+    objective,
+    cfg,
+    *,
+    queue=None,
+    files=None,
+    check=None,
+    profile=None,
+    seconds=3600,
+    mirror=None,
+    trusted=False,
+):
+    if seconds <= 0 or not objective.strip():
+        raise ValueError("Expected a positive budget and an objective")
+    verse = profile == "verse" or repo == (ROOT.parent / "verse").resolve()
+    if not verse and all(
+        (repo / p).exists()
+        for p in ("tools/handoff.py", "docs/build.html", "docs/done.html")
+    ):
+        raise ValueError(
+            "Verse-like checkout detected. Select --profile verse to enable the briefing."
+        )
+    if verse:
+        if queue is not None or check or files:
+            raise ValueError("Verse uses its own board and mandatory checks")
+        if git(repo, "status", "--porcelain", "--", "tools/handoff.py"):
+            raise ValueError("Review modified briefing script first")
+        # Read the actual briefing before scheduling. Issue bodies are never worker input.
+        subprocess.run(
+            ["python3", "tools/handoff.py"],
+            cwd=repo,
+            check=True,
+            timeout=30,
+            stdout=subprocess.DEVNULL,
+        )
+    info = inspect(repo, "verse" if verse else "generic")
+    if info["dirty"]:
+        raise ValueError(
+            "Recovery required. Inspect git status and handoff before building."
+        )
+    jobs = [] if verse else boards.generic(queue, objective, files or [], check)
+    key = uuid.uuid4().hex[:16]
+    folder = runner.RUNS / key
+    folder.mkdir(mode=0o700, parents=True)
+    if mirror:
+        mirror = Path(mirror).resolve()
+        if (
+            git(mirror, "rev-parse", "--is-bare-repository") != "true"
+            or Path(git(mirror, "rev-parse", "--absolute-git-dir")).resolve() != mirror
+        ):
+            raise ValueError("Use a dedicated local bare mirror")
+    base = info["revision"]
+    branch = "local-ai/" + key
+    state = {
+        "kind": "build",
+        "id": key,
+        "repo": str(repo),
+        "profile": info["profile"],
+        "base": base,
+        "head": base,
+        "source_branch": git(repo, "symbolic-ref", "--short", "HEAD"),
+        "branch": branch,
+        "objective": objective,
+        "cfg": cfg,
+        "jobs": jobs,
+        "seconds": seconds,
+        "mirror": str(mirror or ""),
+        "trusted": trusted,
+        "protected": boards.BOARD_FILES if verse else [],
+        "feedback": "",
+        "created": time.time(),
+        "attempts": [],
+        "history": [],
+        "failures": 0,
+        "reason": "",
+    }
+    git(
+        repo,
+        "clone",
+        "-q",
+        "--no-hardlinks",
+        "--no-checkout",
+        "--",
+        str(repo),
+        str(folder / "repo"),
+    )
+    git(folder / "repo", "remote", "remove", "origin")
+    git(folder / "repo", "branch", branch, base)
+    checkpoint(state, "created")
+    return key
+
+
+def status(s):
+    return {
+        k: s[k]
+        for k in (
+            "id",
+            "status",
+            "branch",
+            "head",
+            "reason",
+            "history",
+            "attempts",
+            "updated",
+        )
+    } | {
+        "repository": str(runner.RUNS / s["id"] / "repo"),
+        "tasks": [(t["id"], t["state"]) for t in s["jobs"]],
+        "blockers": {
+            t["id"]: t.get("reason", "see task handoff")
+            for t in s["jobs"]
+            if t["state"] == "blocked"
+        },
+    }
+
+
+def validate_source(s):
+    repo = Path(s["repo"])
+    info = inspect(repo, s["profile"])
+    if (
+        info["dirty"]
+        or info["revision"] != s["base"]
+        or git(repo, "symbolic-ref", "--short", "HEAD") != s["source_branch"]
+    ):
+        raise ValueError("Source changed since start. Reconcile it before resuming.")
+
+
+def check(work, argv, limit, trusted):
+    if trusted:
+        return workers.command(argv, work, limit)
+    # Sandboxed checks have no network or home access. Use installed system tools.
+    if not Path("/usr/bin/sandbox-exec").exists():
+        raise ValueError(
+            "macOS sandbox unavailable. Trusted builds require --trusted-checks."
+        )
+    path = json.dumps(str(work))
+    policy = f"""(version 1)(allow default)(deny network*)(deny file-read-data (subpath "/Users")(subpath "/private/tmp")(subpath "/private/var/folders")(subpath "/Volumes"))(deny file-write*)
+    (deny process-exec (subpath "/Users"))
+    (allow process* sysctl-read mach-lookup file-read-metadata)
+    (allow file-read* (subpath "/usr")(subpath "/private/var/db/dyld")(subpath "/private/var/db/timezone")(subpath "/System")(subpath "/Library/Developer")
+      (subpath "/opt/homebrew")(subpath "/bin")(subpath "/dev")(subpath "/private/etc")
+      (subpath {path}))
+    (allow file-read-data (subpath {path}))
+    (allow file-write* (subpath {path})(literal "/dev/null"))
+    (deny file-write* (subpath {json.dumps(str(work / ".git"))}))"""
+    env = {
+        "PATH": "/opt/homebrew/bin:/usr/bin:/bin",
+        "HOME": str(work),
+        "TMPDIR": str(work),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "LC_ALL": "C",
+    }
+    return workers.command(
+        ["/usr/bin/sandbox-exec", "-p", policy, *argv], work, limit, env=env
+    )
+
+
+def handover(s, storage):
+    """Reconcile pending verified commit after interruption. Publish only to a local bare mirror."""
+    pending = s["pending"]
+    ref = "refs/heads/" + s["branch"]
+    tip = git(storage, "rev-parse", ref)
+    if tip == s["head"]:
+        git(storage, "update-ref", ref, pending["commit"], tip)
+    elif tip != pending["commit"]:
+        raise ValueError("Conflicting branch during delivery")
+    if s["mirror"]:
+        mirror = Path(s["mirror"])
+        previous = git(mirror, "for-each-ref", "--format=%(objectname)", ref)
+        expected = s["head"] if s["history"] else ""
+        if previous != pending["commit"]:
+            if previous != expected:
+                raise ValueError("Mirror branch changed")
+            git(storage, "push", "-q", str(mirror), ref + ":" + ref)
+            if git(mirror, "rev-parse", ref) != pending["commit"]:
+                raise ValueError("Unacknowledged mirror update")
+    s["head"] = pending["commit"]
+    job = next(j for j in s["jobs"] if j["id"] == pending["task"])
+    action = pending["action"]
+    job["state"] = "doing" if action in ("claim", "step") else action
+    if action == "step":
+        job["cursor"] += 1
+    s["history"].append(s.pop("pending"))
+    if action == "blocked":
+        job["reason"] = s["feedback"][:500]
+    s.update(feedback="", failures=0, reason="", last_answer=None)
+    checkpoint(s, "running")
+
+
+def stage(work, names):
+    git(work, "--literal-pathspecs", "add", "--", *names)
+    return git(work, "write-tree")
+
+
+def transaction(s, work, storage, task, action, names, summary, deadline):
+    verse = s["profile"] == "verse"
+    if verse:
+        boards.transition(work, task["id"], action, summary)
+        names = names + boards.BOARD_FILES
+    tree = stage(work, names if not verse else names[:-1])
+    for argv in task["checks"]:
+        limit = min(s["cfg"].get("check_timeout", 900), deadline - time.monotonic())
+        if limit <= 0:
+            raise TimeoutError("Build budget reached")
+        code, output = check(work, argv, limit, s["trusted"])
+        if code:
+            if code < 0 or "sandbox_apply:" in output:
+                raise RuntimeError(
+                    f"Check process or sandbox failed: {code} {output[-300:]}"
+                )
+            raise ValueError(f"{argv[0]} exited {code}: " + output[-2400:])
+        if verse and argv == boards.VERSE_GATES[0]:
+            if git(work, "write-tree") != tree or git(
+                work, "diff", "--name-only", "--", ".", ":!docs/generated-data.js"
+            ):
+                raise ValueError("Generator changed unexpected files")
+            tree = stage(work, names)
+        if (
+            git(work, "write-tree") != tree
+            or git(work, "diff", "--name-only")
+            or git(work, "rev-parse", "HEAD") != s["head"]
+        ):
+            raise ValueError("Checks changed the candidate tree")
+    changed = set(git(work, "diff", "--cached", "--name-only", "-z").split("\0")) - {""}
+    if not changed or changed - set(names):
+        raise ValueError("Empty or out-of-scope candidate")
+    validate_source(s)
+    title = task["id"] + ": " + summary
+    sha = git(
+        work,
+        "-c",
+        "user.name=local-ai",
+        "-c",
+        "user.email=local-ai@localhost",
+        "commit-tree",
+        tree,
+        "-p",
+        s["head"],
+        "-m",
+        title,
+    )
+    git(storage, "fetch", "-q", "--no-tags", str(work), sha)
+    s["pending"] = {
+        "task": task["id"],
+        "action": action,
+        "commit": sha,
+        "tree": tree,
+        "summary": summary,
+        "files": sorted(changed),
+        "gates": task["checks"],
+    }
+    checkpoint(s, "delivering")
+
+
+def tick(s, folder, storage, work, deadline):
+    verse = s["profile"] == "verse"
+    task = boards.next_job(s["jobs"])
+    if verse:
+        subprocess.run(
+            ["python3", "tools/handoff.py"],
+            cwd=work,
+            stdout=subprocess.DEVNULL,
+            check=True,
+            timeout=30,
+        )
+        fresh, reason = boards.verse(work)
+        if not fresh:
+            s["reason"] = reason
+            return False
+        if not s["trusted"]:
+            raise PermissionError(
+                "Verse needs Docker and local build tools. Use --trusted-checks on trusted code."
+            )
+        if task and task["id"] != fresh["id"]:
+            raise ValueError("Board and ledger disagree")
+        if not task:
+            task = fresh
+            s["jobs"].append(task)
+        else:
+            task.update(goal=fresh["goal"], handoff=fresh["handoff"])
+    if not task:
+        s["reason"] = "no eligible tasks remaining"
+        return False
+    task.setdefault("cursor", 0)
+    if task["id"] != s.get("active"):
+        s.update(active=task["id"], feedback="", last_answer=None, failures=0)
+    checkpoint(s, "running")
+    if task["state"] == "todo":
+        if verse:
+            transaction(
+                s, work, storage, task, "claim", [], "Claim " + task["id"], deadline
+            )
+            return True
+        task["state"] = "doing"
+        checkpoint(s, "running")
+    if s["failures"] > s["cfg"]["repairs"]:
+        if verse:
+            transaction(
+                s,
+                work,
+                storage,
+                task,
+                "blocked",
+                [],
+                "Blocked after bounded verification attempts. Review run " + s["id"],
+                deadline,
+            )
+        else:
+            task.update(state="blocked", reason=s["feedback"])
+            s.update(failures=0, feedback="", last_answer=None)
+            checkpoint(s, "running")
+        return True
+
+    def call(prompt, model=None):
+        cfg = s["cfg"].copy()
+        if model:
+            cfg["model"] = cfg.get("models", {}).get(model, model)
+        cfg["timeout"] = min(cfg["timeout"], deadline - time.monotonic())
+        if cfg["timeout"] <= 0:
+            raise TimeoutError("Build budget reached")
+        start = time.monotonic()
+        response = workers.ask(prompt, cfg)
+        s["attempts"].append(
+            {
+                "task": task["id"],
+                "model": cfg["model"],
+                "seconds": round(time.monotonic() - start, 2),
+                "chars": len(prompt),
+            }
+        )
+        checkpoint(s, "running")
+        return response
+
+    if (
+        s["failures"] == s["cfg"]["repairs"]
+        and s["feedback"]
+        and s["cfg"].get("escalate")
+    ):
+        tip = call(
+            "Diagnose only. No tools. " + task["goal"] + "\n" + s["feedback"],
+            s["cfg"]["escalate"],
+        )
+        s["feedback"] += "\nDiagnosis: " + tip[:1800]
+    names = []
+    try:
+        names, summary = editor.propose(work, folder, task, s, call)
+        action = "step" if task["cursor"] + 1 < len(task["steps"]) else "done"
+        transaction(s, work, storage, task, action, names, summary, deadline)
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        s["failures"] += 1
+        previous = (
+            git(
+                work,
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--unified=1",
+                "HEAD",
+                "--",
+                *names,
+            )
+            if names
+            else ""
+        )
+        s["feedback"] = (
+            "Previous candidate discarded. Retry against original step input. "
+            + str(exc)[:2800]
+        )
+        if previous:
+            s["feedback"] += "\nFailed change for reference only:\n" + previous[:3500]
+        if s["attempts"]:
+            s["attempts"][-1]["failure"] = str(exc)[:140]
+        checkpoint(s, "repair")
+    return True
+
+
+def execute(key):
+    folder = runner.RUNS / key
+    storage = folder / "repo"
+    with (folder / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        s = runner.load(key)
+        if s["status"] == "finished":
+            return s
+        fingerprint = hashlib.sha256(s["repo"].encode()).hexdigest()
+        with (runner.RUNS / fingerprint).open("a") as project_lock:
+            fcntl.flock(project_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + s["seconds"]
+            (folder / "pause").unlink(missing_ok=True)
+            try:
+                while True:
+                    validate_source(s)
+                    if "pending" in s:
+                        handover(s, storage)
+                    if (
+                        git(storage, "rev-parse", "refs/heads/" + s["branch"])
+                        != s["head"]
+                    ):
+                        raise ValueError("Unexpected branch movement")
+                    if (folder / "pause").exists() or time.monotonic() >= deadline:
+                        s["reason"] = "pause requested or time budget reached"
+                        checkpoint(s, "paused")
+                        return s
+                    with tempfile.TemporaryDirectory(prefix="local-ai-step-") as tmp:
+                        work = Path(tmp).resolve() / "work"
+                        git(
+                            storage,
+                            "clone",
+                            "-q",
+                            "--no-checkout",
+                            "--no-hardlinks",
+                            "--",
+                            str(storage),
+                            str(work),
+                        )
+                        git(work, "remote", "remove", "origin")
+                        git(work, "checkout", "-q", "--detach", s["head"])
+                        if not tick(s, folder, storage, work, deadline):
+                            incomplete = any(t["state"] != "done" for t in s["jobs"])
+                            checkpoint(s, "blocked" if incomplete else "finished")
+                            return s
+            except (subprocess.TimeoutExpired, TimeoutError) as exc:
+                s["reason"] = str(exc)[:400] or "Timed out"
+                checkpoint(s, "paused")
+                return s
+            except BaseException as exc:
+                s["reason"] = str(exc)[:400] or "interrupted"
+                checkpoint(s, "interrupted")
+                raise

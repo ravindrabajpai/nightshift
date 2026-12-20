@@ -1,0 +1,274 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from localai import boards, build, context, editor, runner
+from localai.projects import git
+
+
+def answer(value):
+    return json.dumps(
+        {
+            "summary": "set " + value,
+            "edits": [{"path": "value.py", "start": 1, "end": 1, "text": value}],
+        }
+    )
+
+
+class Build(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.enterContext(patch.object(runner, "RUNS", self.root / "runs"))
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        (self.repo / "value.py").write_text("bad\n")
+        (self.repo / "secrets.py").write_text("danger\n")
+        (self.repo / "AGENTS.md").write_text("Preserve checks.")
+        git(self.repo, "add", ".")
+        git(
+            self.repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "base",
+        )
+        self.cfg = {"timeout": 5, "repairs": 1, "model": "test"}
+        self.mirror = self.root / "mirror"
+        git(self.repo, "init", "--bare", "-q", str(self.mirror))
+
+    def job(self, key, value, deps=None):
+        return {
+            "id": key,
+            "goal": "set " + value,
+            "files": ["value.py"],
+            "deps": deps or [],
+            "checks": [
+                [
+                    sys.executable,
+                    "-c",
+                    f'assert open("value.py").read().strip()=={value!r}',
+                ]
+            ],
+        }
+
+    def start(self, *jobs):
+        return build.start(
+            self.repo,
+            "build",
+            self.cfg,
+            queue=list(jobs),
+            trusted=True,
+            mirror=self.mirror,
+        )
+
+    def test_dependency_retry_push(self):
+        key = self.start(self.job("B", "second", ["A"]), self.job("A", "first"))
+        with patch(
+            "localai.workers.ask",
+            side_effect=[answer("wrong"), answer("first"), answer("second")],
+        ):
+            s = build.execute(key)
+        self.assertEqual([e["task"] for e in s["history"]], ["A", "B"])
+        self.assertEqual(git(self.mirror, "show", s["branch"] + ":value.py"), "second")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(build.execute(key)["head"], s["head"])
+
+    def test_block_and_continue(self):
+        key = self.start(
+            self.job("A", "first"), self.job("B", "second", ["A"]), self.job("C", "ok")
+        )
+        with patch(
+            "localai.workers.ask", side_effect=[answer("wrong")] * 2 + [answer("ok")]
+        ):
+            s = build.execute(key)
+        self.assertEqual([t["state"] for t in s["jobs"]], ["blocked", "todo", "done"])
+        self.assertEqual(len(s["history"]), 1)
+
+    def test_interrupted_push(self):
+        key = self.start(self.job("A", "ok"))
+
+        def fail(path, *argv):
+            if argv[0] == "push":
+                raise OSError("mirror offline")
+            return git(path, *argv)
+
+        with (
+            patch("localai.workers.ask", return_value=answer("ok")),
+            patch("localai.build.git", side_effect=fail),
+            self.assertRaises(OSError),
+        ):
+            build.execute(key)
+        pending = runner.load(key)["pending"]
+        with patch("localai.workers.ask", side_effect=AssertionError):
+            s = build.execute(key)
+        self.assertEqual(s["head"], pending["commit"])
+        self.assertEqual(len(s["history"]), 1)
+
+    def test_conflict(self):
+        key = self.start(self.job("A", "ok"))
+        s = runner.load(key)
+        git(self.repo, "push", "-q", str(self.mirror), "HEAD:refs/heads/" + s["branch"])
+        with (
+            patch("localai.workers.ask", return_value=answer("ok")),
+            self.assertRaisesRegex(ValueError, "Mirror"),
+        ):
+            build.execute(key)
+        self.assertEqual(runner.load(key)["history"], [])
+
+    def test_changed_gate(self):
+        row = self.job("A", "ok")
+        row["checks"] = [
+            [sys.executable, "-c", 'open("value.py","w").write("mutated")']
+        ]
+        key = self.start(row)
+        with patch("localai.workers.ask", return_value=answer("ok")):
+            self.assertEqual(build.execute(key)["history"], [])
+
+    def test_pause(self):
+        key = self.start(self.job("A", "ok"), self.job("B", "two"))
+
+        def pause(*args):
+            (runner.RUNS / key / "pause").touch()
+            return answer("ok")
+
+        with patch("localai.workers.ask", side_effect=pause):
+            self.assertEqual(build.execute(key)["status"], "paused")
+        with patch("localai.workers.ask", return_value=answer("two")):
+            self.assertEqual(len(build.execute(key)["history"]), 2)
+
+    def test_nested_index_and_hash(self):
+        mapping = context.index(self.repo, self.root)
+        self.assertNotIn("secrets.py", mapping)
+        e = context.evidence(self.repo, mapping, "value", ["value.py"], [])
+        self.assertIn("AGENTS.md", e["instructions"])
+        e["files"][0]["last"] = 1
+        (self.repo / "value.py").write_text("changed")
+        with self.assertRaises(ValueError):
+            editor.apply(self.repo, e["files"], json.loads(answer("good"))["edits"], [])
+
+    def test_pause_for_decision(self):
+        key = self.start(self.job("A", "ok"))
+        with (
+            patch("localai.workers.ask", return_value='{"decision":"choose API"}'),
+            self.assertRaises(PermissionError),
+        ):
+            build.execute(key)
+        self.assertIn("choose API", runner.load(key)["reason"])
+
+    def test_missing_dep(self):
+        with self.assertRaises(ValueError):
+            self.start(self.job("A", "ok", ["X"]))
+
+    def test_multiple_steps(self):
+        row = self.job("A", "ok")
+        row.update(
+            steps=["one", "two"],
+            checks=[
+                [
+                    sys.executable,
+                    "-c",
+                    'assert open("value.py").read().strip() in ("one","two")',
+                ]
+            ],
+        )
+        key = self.start(row)
+        with patch("localai.workers.ask", side_effect=[answer("one"), answer("two")]):
+            s = build.execute(key)
+        self.assertEqual([e["action"] for e in s["history"]], ["step", "done"])
+
+    def test_verse_end_to_end(self):
+        docs = self.repo / "docs"
+        docs.mkdir()
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools/handoff.py").write_text("print('fixture')")
+        row = {
+            "id": "PB-1",
+            "state": "todo",
+            "agent": "",
+            "code": ["value.py"],
+            "deps": [],
+            "name": "Fix value",
+        }
+        (docs / "build.html").write_text(
+            '<section id="section-agent-rules">read first</section>'
+            '<div id="handoff-log"><article class="handoff">Agreed PB-1</article></div>'
+            '<details class="spec" id="PB-1"><dt>Notes</dt><dd>fix value</dd></details>'
+            '<script id="tasks">' + json.dumps([row]) + "</script>"
+        )
+        (docs / "done.html").write_text(
+            '<section id="section-done-specs" class="arch-section section-panel" hidden></section>'
+            '<div id="handoff-archive"></div><script id="tasks-done">[]</script>'
+        )
+        (docs / "generated-data.js").write_text("data")
+        git(self.repo, "add", ".")
+        git(
+            self.repo,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "board",
+        )
+        original = boards.verse
+
+        def schedule(repo):
+            return original(repo, {"approved": ["PB-1"], "held": []})
+
+        key = build.start(
+            self.repo, "continue", self.cfg, profile="verse", trusted=True
+        )
+        with (
+            patch.object(boards, "verse", side_effect=schedule),
+            patch.object(build, "check", return_value=(0, "")) as gate,
+            patch("localai.workers.ask", return_value=answer("ok")),
+        ):
+            s = build.execute(key)
+        self.assertEqual(
+            [x.args[1] for x in gate.call_args_list], boards.VERSE_GATES * 2
+        )
+        self.assertEqual([h["action"] for h in s["history"]], ["claim", "done"])
+        self.assertEqual(
+            git(runner.RUNS / key / "repo", "show", s["head"] + ":value.py"), "ok"
+        )
+        self.assertIn(
+            '"state": "done"',
+            git(runner.RUNS / key / "repo", "show", s["head"] + ":docs/done.html"),
+        )
+
+    def test_escalate_once(self):
+        self.cfg.update(escalate="other")
+        key = self.start(self.job("A", "ok"))
+        with patch(
+            "localai.workers.ask",
+            side_effect=[answer("wrong"), "diagnosis", answer("ok")],
+        ):
+            s = build.execute(key)
+        self.assertEqual([t["model"] for t in s["attempts"]], ["test", "other", "test"])
+
+    def test_no_budget_no_call(self):
+        key = self.start(self.job("A", "ok"))
+        with patch("localai.build.time.monotonic", side_effect=[0, 9999]):
+            self.assertEqual(build.execute(key)["status"], "paused")
+
+    def test_unreachable(self):
+        with self.assertRaisesRegex(ValueError, "unreachable"):
+            editor.validate_python(
+                "def f(): return 1", "def f():\n    return 1\n    return 1"
+            )
+        with self.assertRaisesRegex(ValueError, "syntax"):
+            editor.validate_python("x=1", "def x")
+
+    def test_cycle(self):
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            self.start(self.job("A", "ok", ["B"]), self.job("B", "ok", ["A"]))

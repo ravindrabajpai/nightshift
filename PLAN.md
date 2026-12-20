@@ -29,3 +29,18 @@ Local model calls stay on loopback. Issue queries, package retrieval and Git pub
 ## Milestones
 
 First deliver a supervised patch with reproducible checks and recovery (1–5). Then prove automatic context selection and project transactions offline (6–8). Finally prove reliable unattended execution (9–11). Track actual capabilities and remaining limits in README.md.
+
+## Implementation checkpoint, 19 December 2026
+
+The autonomous command is `./local-ai build --repo ../verse`. See [usage and trust settings](README.md) and [evidence](VALIDATION.md).
+
+| Stage | Delivered | Remaining acceptance work |
+|---|---|---|
+| 6 | Tree-keyed path and symbol index, hashed line reads, scope, nested instructions, Rust export lookup and bounded follow-ups | Extend language coverage and compare realistic full-project retrieval cost. Secret exclusion is heuristic. |
+| 7 | Generic dependency queue and Verse adapter with approvals, owner holds, claim, step, blocker, archive and handoff rotation | Free-form owner decisions and complex HTML changes still need review. Dirty or foreign claims stop safely. |
+| 8 | Disposable step clones, candidate tree checks, Git commits, lock, delivery ledger and local bare mirror | No external publication. Run full Verse gates on an approved project change first. |
+| 9 | Repeated scheduling, fresh workers, retry and diagnostic limits, time budgets, pause, status, resume and handoff | Multi-task drill completed. Overnight endurance and unattended live backlog qualification remain open. |
+| 10 | Foreground server control, real readiness probe, model switching, swap sampling and watch command | Switch tests use doubles. Live cold reload and extended memory-pressure measurements remain open. |
+| 11 | Two workers and five historical excerpt cases with three trials each, plus board and failure-injection tests | Excerpt checks are a first screen. Require full held-out tasks and clean project checks before enabling live pushes. |
+
+The first release boundary is local branch creation. The runner does not interpret a prompt as permission to publish externally. The original switcher remains outside version control.
