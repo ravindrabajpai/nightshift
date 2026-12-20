@@ -120,6 +120,8 @@ def apply(repo, evidence, edits, create):
         for a, b, text in sorted(group, reverse=True):
             if max(a, b) >= prior or b > len(lines):
                 raise ValueError("Overlapping changes")
+            if text and lines and a > len(lines) and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
             lines[a - 1 : b] = [text.rstrip("\n") + "\n"] if text else []
             prior = a
         if "".join(lines) != old:

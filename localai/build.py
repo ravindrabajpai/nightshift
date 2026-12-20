@@ -312,7 +312,10 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         boards.transition(work, task["id"], action, summary)
         names = names + boards.BOARD_FILES
     tree = stage(work, names if not verse else names[:-1])
-    for argv in task["checks"]:
+    gates = list(task["checks"])
+    if verse and action in ("step", "done"):
+        gates.append(boards.VERSE_E2E)
+    for argv in gates:
         run_check(s, work, task, action, argv, tree, deadline)
         if verse and argv == boards.VERSE_GATES[0]:
             if git(work, "write-tree") != tree or git(
@@ -344,7 +347,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         )
         if not diff:
             raise ValueError("No implementation diff to review")
-        reviewer = hybrid.review(s, task, diff, deadline)
+        reviewer = hybrid.review(s, task, diff, deadline, gates)
     validate_source(s)
     title = task["id"] + ": " + summary
     sha = git(
@@ -369,7 +372,7 @@ def transaction(s, work, storage, task, action, names, summary, deadline):
         "reviewer": reviewer,
         "summary": summary,
         "files": sorted(changed),
-        "gates": task["checks"],
+        "gates": gates,
     }
     checkpoint(s, "delivering")
 
@@ -508,6 +511,7 @@ def tick(s, folder, storage, work, deadline, retry=None):
         )
         s["feedback"] += "\nDiagnosis: " + tip[:1800]
     names = []
+    fixing_lint = bool(s.get("lint_retry"))
     try:
         if s.get("candidate"):
             names, summary, digest = s["candidate"]
@@ -579,7 +583,8 @@ def tick(s, folder, storage, work, deadline, retry=None):
             if target and names == [target[0]] and not s.get("lint_attempted"):
                 s["lint_attempted"] = True
                 s["lint_retry"] = [candidate[2], target, s.get("author")]
-        s["failures"] += 1
+        if not fixing_lint:
+            s["failures"] += 1
         previous = (
             git(
                 work,

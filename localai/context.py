@@ -33,9 +33,13 @@ PRIVATE = re.compile(
     r"(^|/)(\.git|\.env|\.ssh|\.aws|\.npmrc|\.netrc|.*(?:secret|credential|password|private.key|token|id_rsa)|.*\.(?:key|pem|p12|pfx)$)",
     re.IGNORECASE,
 )
+# Keys and tokens have no spaces, so quoted prose is allowed. Passwords may have spaces.
+# sk- must start a word, also after an escaped newline because prompts are checked as JSON.
 KEY = re.compile(
-    r'BEGIN .*PRIVATE KEY|(?:password|api[_-]?key|secret|token)\s*[:=]\s*["\x27][^"\x27]{8,}|(?:ghp_|sk-|AKIA)[a-zA-Z0-9_-]{16,}',
-    re.IGNORECASE,
+    r'BEGIN .*PRIVATE KEY|password\s*[:=]\s*["\x27][^"\x27]{8,}'
+    r'|(?:api[_-]?key|secret|token)\s*[:=]\s*["\x27][^"\x27\s]{8,}(?:["\x27]|$)'
+    r"|(?:(?:(?<![a-zA-Z0-9])|(?<=\\[nrt]))sk-|ghp_|AKIA)[a-zA-Z0-9_-]{16,}",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 

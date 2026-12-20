@@ -185,7 +185,7 @@ class Build(unittest.TestCase):
             s = build.execute(key)
         self.assertEqual([e["action"] for e in s["history"]], ["step", "done"])
 
-    def test_verse_end_to_end(self):
+    def verse_board(self, code="value.py"):
         docs = self.repo / "docs"
         docs.mkdir()
         (self.repo / "tools").mkdir()
@@ -194,7 +194,7 @@ class Build(unittest.TestCase):
             "id": "PB-1",
             "state": "todo",
             "agent": "",
-            "code": ["value.py"],
+            "code": [code],
             "deps": [],
             "name": "Fix value",
         }
@@ -225,18 +225,24 @@ class Build(unittest.TestCase):
         def schedule(repo, retry=None):
             return original(repo, {"approved": ["PB-1"], "held": []}, retry=retry)
 
+        self.enterContext(patch.object(boards, "verse", side_effect=schedule))
+
+    def test_verse_end_to_end(self):
+        self.verse_board()
         key = build.start(
             self.repo, "continue", self.cfg, profile="verse", trusted=True
         )
         with (
-            patch.object(boards, "verse", side_effect=schedule),
             patch.object(build, "check", return_value=(0, "")) as gate,
             patch("localai.workers.ask", return_value=answer("ok")),
         ):
             s = build.execute(key)
         self.assertEqual(
-            [x.args[1] for x in gate.call_args_list], boards.VERSE_GATES * 2
+            [x.args[1] for x in gate.call_args_list],
+            boards.VERSE_GATES * 2 + [["just", "e2e"]],
         )
+        self.assertNotIn(["just", "e2e"], s["history"][0]["gates"])
+        self.assertIn(["just", "e2e"], s["history"][1]["gates"])
         self.assertEqual([h["action"] for h in s["history"]], ["claim", "done"])
         self.assertEqual(
             git(runner.RUNS / key / "repo", "show", s["head"] + ":value.py"), "ok"
@@ -250,7 +256,6 @@ class Build(unittest.TestCase):
             self.repo, "continue", self.cfg, profile="verse", trusted=True
         )
         with (
-            patch.object(boards, "verse", side_effect=schedule),
             patch.object(build, "check", return_value=(0, "")),
         ):
             with patch("localai.workers.ask", return_value=answer("bad")):
@@ -292,14 +297,19 @@ class Build(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cycle"):
             self.start(self.job("A", "ok", ["B"]), self.job("B", "ok", ["A"]))
 
-    def hybrid_run(self):
+    def hybrid_run(self, profile=None):
         import tomllib
 
         from localai.projects import ROOT
 
         policy = tomllib.loads((ROOT / "settings.toml").read_text())["hybrid"]
         self.cfg.update(use_hybrid=True, hybrid=policy)
-        key = self.start(self.job("A", "ok"))
+        if profile:
+            key = build.start(
+                self.repo, "continue", self.cfg, profile=profile, trusted=True
+            )
+        else:
+            key = self.start(self.job("A", "ok"))
         windows = {k: {"used": 10, "reset": 4102444800} for k in ["5h", "weekly"]}
         snapshot = self.enterContext(
             patch("localai.quotas.snapshots", return_value={"codex": windows})
@@ -523,3 +533,128 @@ class Build(unittest.TestCase):
             ["src/View.tsx"],
         )
         self.assertIn("let host: string;", view.read_text())
+
+    def test_failed_lint_fix_keeps_subscription_repair(self):
+        (self.repo / "view.ts").write_text("bad\n")
+        self.verse_board("view.ts")
+        key, _, invoke, ask = self.hybrid_run(profile="verse")
+
+        def edit(value):
+            return answer(value).replace("value.py", "view.ts")
+
+        def gate(work, argv, limit, trusted, log=None):
+            if argv[1] == "check" and "lint" in (work / "view.ts").read_text():
+                return 1, f"{work}/view.ts\n  1:1  error  Unused value  no-unused-vars\n"
+            return 0, ""
+
+        ask.side_effect = [edit("lint"), "{}"]
+        invoke.side_effect = ["plan", edit("good"), '{"pass":true,"findings":[]}']
+        with patch.object(build, "check", side_effect=gate):
+            s = build.execute(key)
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(
+            [e["role"] for e in s["frontier"]], ["plan", "repair", "review"]
+        )
+        self.assertEqual([h["action"] for h in s["history"]], ["claim", "done"])
+
+    def test_failed_browser_gate_blocks_step(self):
+        self.verse_board()
+        key = build.start(
+            self.repo, "continue", self.cfg, profile="verse", trusted=True
+        )
+
+        def gate(work, argv, limit, trusted, log=None):
+            return (1, "Error: page broken") if argv[1] == "e2e" else (0, "")
+
+        with (
+            patch.object(build, "check", side_effect=gate),
+            patch("localai.workers.ask", side_effect=[answer("a"), answer("b")]) as ask,
+        ):
+            s = build.execute(key)
+        self.assertEqual([h["action"] for h in s["history"]], ["claim", "blocked"])
+        self.assertIn("page broken", ask.call_args.args[0])
+
+    def test_fenced_review(self):
+        key, _, invoke, _ = self.hybrid_run()
+        invoke.side_effect = ["plan", '```json\n{"pass":true,"findings":[]}\n```']
+        self.assertEqual(build.execute(key)["status"], "finished")
+
+    def test_secret_filter(self):
+        fake = "sk-" + "a1" * 12
+        for text in (
+            fake,
+            json.dumps("first\n" + fake),
+            f'key = "{fake}"',
+            'token = "' + "b2" * 8 + '"',
+            'password = "four words with spaces"',
+            "ghp_" + "c3" * 12,
+        ):
+            self.assertTrue(context.KEY.search(text), text)
+        for text in (
+            "risk-assessment-summary-page",
+            "task-management-panel-wide",
+            "no_token: 'Ether is not connected to Plasma.'",
+        ):
+            self.assertIsNone(context.KEY.search(text), text)
+
+    def test_withheld_prompt_only_stops_review(self):
+        import time
+
+        from localai import hybrid
+
+        key, _, invoke, _ = self.hybrid_run()
+        state = runner.load(key)
+        for prompt in ("sk-" + "a1" * 12, "x" * 105001):
+            for role in ("plan", "repair"):
+                self.assertEqual(
+                    hybrid.dispatch(
+                        state, {"id": "A"}, role, prompt, time.monotonic() + 5
+                    ),
+                    (None, None),
+                )
+            with self.assertRaises(hybrid.Deferred):
+                hybrid.dispatch(
+                    state, {"id": "A"}, "review", prompt, time.monotonic() + 5
+                )
+        invoke.assert_not_called()
+
+    def test_waits_for_other_build(self):
+        import fcntl
+        import time
+
+        from localai import hybrid
+
+        key, _, invoke, _ = self.hybrid_run()
+        state = runner.load(key)
+        invoke.return_value = "tip"
+
+        def ask(seconds=30):
+            return hybrid.dispatch(
+                state, {"id": "A"}, "plan", "hi", time.monotonic() + seconds
+            )
+
+        with (runner.RUNS / "subscription.lock").open("a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with self.assertRaises(TimeoutError):
+                ask(0.05)
+            (runner.RUNS / key / "pause").touch()
+            with self.assertRaises(hybrid.Deferred):
+                ask()
+            (runner.RUNS / key / "pause").unlink()
+            invoke.assert_not_called()
+            with patch(
+                "localai.hybrid.time.sleep",
+                side_effect=lambda _: fcntl.flock(other, fcntl.LOCK_UN),
+            ) as wait:
+                self.assertEqual(ask()[1], "tip")
+            wait.assert_called_once()
+
+    def test_append_without_final_newline(self):
+        path = self.repo / "value.py"
+        for old, expected in (("one\ntwo", "one\ntwo\nthree\n"), ("", "three\n")):
+            path.write_text(old)
+            f = context.read(self.repo, "value.py")
+            f["last"] = last = len(old.splitlines())
+            edit = dict(path="value.py", start=last + 1, end=last, text="three")
+            editor.apply(self.repo, [f], [edit], [])
+            self.assertEqual(path.read_text(), expected)

@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import context, quotas, runner, workers
+from . import context, editor, quotas, runner, workers
 
 
 class Deferred(RuntimeError):
@@ -126,6 +126,8 @@ def choose(policy, role, windows, events, exclude):
 
 def dispatch(s, task, role, prompt, deadline, exclude=None):
     if context.KEY.search(prompt) or len(prompt) > 105000:
+        if role != "review":
+            return None, None  # Optional help. The local worker continues.
         raise Deferred("Sensitive or oversized prompt withheld")
     policy = s["cfg"]["hybrid"]
     events = s.setdefault("frontier", [])
@@ -171,9 +173,23 @@ class RouteFailed(Exception):
     pass
 
 
+def acquire(lock, folder, deadline):
+    """Wait for another build's subscription request, within the budget."""
+    while True:
+        try:
+            return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if (folder / "pause").exists():
+                raise Deferred("Paused while another build uses a subscription")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("Budget exhausted")
+            time.sleep(min(1, left))
+
+
 def attempt(s, task, role, prompt, deadline, blocked, policy, events):
     with (runner.RUNS / "subscription.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        acquire(lock, runner.RUNS / s["id"], deadline)
         remaining = deadline - time.monotonic()
         if remaining < 2:
             raise TimeoutError("Budget exhausted")
@@ -268,7 +284,7 @@ def prepare(s, task, deadline):
     s.update(planned=key, advice=tip[:3000] if tip else "")
 
 
-def review(s, task, diff, deadline):
+def review(s, task, diff, deadline, gates):
     prompt = """Independently review this complete step diff. Tests passed. Reject concrete errors,
 missing current step requirements, unauthorized behavior or weakened tests. Assess this step
 only. Return JSON only {"pass":true,"findings":[]} or {"pass":false,"findings":["..."]}.
@@ -278,13 +294,13 @@ only. Return JSON only {"pass":true,"findings":[]} or {"pass":false,"findings":[
             "current_step": task["steps"][task["cursor"]]
             if task["steps"]
             else task["goal"],
-            "checks": task["checks"],
+            "checks": gates,
             "diff": diff,
         }
     )
     name, answer = dispatch(s, task, "review", prompt, deadline, s.get("author"))
     try:
-        result = json.loads(answer)
+        result = editor.parse(answer)
         if type(result["pass"]) != bool or not isinstance(result["findings"], list):
             raise ValueError("Malformed review")
     except (KeyError, ValueError, TypeError) as exc:

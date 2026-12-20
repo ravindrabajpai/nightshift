@@ -10,6 +10,8 @@ from . import context
 from .projects import ROOT, Board, select
 
 VERSE_GATES = [["just", "gen-ui-docs"], ["just", "check"], ["just", "test"]]
+# Browser tests run only when a commit changes code. Board-only commits skip them.
+VERSE_E2E = ["just", "e2e"]
 BOARD_FILES = ["docs/build.html", "docs/done.html", "docs/generated-data.js"]
 
 
