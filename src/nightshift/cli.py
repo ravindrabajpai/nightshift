@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 
-from . import engine, frontier, splash
+from . import engine, frontier, splash, storage
 
 
 def run(argv=None):
@@ -55,6 +55,15 @@ def run(argv=None):
     p_diff = sub.add_parser("diff", help="Show the git diff on a run's private branch")
     p_diff.add_argument("id")
 
+    p_clean = sub.add_parser("clean", help="Reclaim disk space in .runs/ (QA clones, build caches, old finished runs)")
+    p_clean.add_argument("--dry-run", action="store_true", help="Report what would be cleaned without deleting")
+    p_clean.add_argument("--max-gb", type=float, default=storage.DEFAULT_MAX_RUNS_GB,
+                         help=f"Target .runs/ size budget in GB (default: {storage.DEFAULT_MAX_RUNS_GB:g})")
+    p_clean.add_argument("--keep", type=int, default=storage.DEFAULT_KEEP_RUNS,
+                         help=f"Always keep the newest N runs (default: {storage.DEFAULT_KEEP_RUNS})")
+    p_clean.add_argument("--include-stopped", action="store_true", help="Also prune old stopped runs")
+    p_clean.add_argument("--include-legacy", action="store_true", help="Also prune legacy non-batch folders")
+
     args = parser.parse_args(argv)
 
     if args.action == "frontier":
@@ -99,6 +108,16 @@ def run(argv=None):
         return subprocess.call(
             ["git", "-C", str(folder / "repo"), "diff", "--no-ext-diff", state["base"], "HEAD"]
         )
+    if args.action == "clean":
+        report = storage.clean(
+            max_gb=args.max_gb,
+            keep=args.keep,
+            include_stopped=args.include_stopped,
+            include_legacy=args.include_legacy,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(report, indent=2))
+        return 0
     return 1
 
 

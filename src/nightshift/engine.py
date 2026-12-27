@@ -10,7 +10,7 @@ import uuid
 from html import escape
 from pathlib import Path
 
-from . import dashboard, decisions, evidence, process, prompt, usage
+from . import dashboard, decisions, evidence, process, prompt, storage, usage
 from .git_ops import RUNS, digest, git, private_head, verify_workspace, write
 
 
@@ -46,6 +46,7 @@ def validate(repo, plan):
 
 def start(repo, plan):
     validate(repo, plan)
+    storage.enforce_budget(RUNS)
     folder = RUNS / ("batch-" + uuid.uuid4().hex[:12])
     folder.mkdir(mode=0o700, parents=True)
     work = folder / "repo"
@@ -373,6 +374,7 @@ def step(folder, state, *, continuation=0):
             verify_workspace(folder)
             write(journal_path, json.dumps(expected_promo))
             git(repo, "push", "-q", "origin", f"{state['candidate']}:refs/heads/{folder.name}")
+        storage.clean_build_artifacts(repo)
         state.pop("check_index", None)
         entry["result"] = "verified"
         state.update(status="finished", phase="UAT", reason="Ready for owner review and UAT")
@@ -386,13 +388,16 @@ def step(folder, state, *, continuation=0):
 
     if qa:
         work = folder / (stem + "-copy")
-        git(folder, "clone", "-q", "--no-local", str(repo), str(work))
-        git(work, "remote", "remove", "origin")
-        if git(work, "rev-parse", "HEAD") != state["candidate"]:
-            raise ValueError("QA copy mismatch")
-        command = process.claude_qa_argv(plan["qa"])
-        process.invoke([*command, assignment], work, timeout, output)
-        report, verdict = prompt.parse_qa_response(output.read_text(), state)
+        try:
+            git(folder, "clone", "-q", "--no-local", str(repo), str(work))
+            git(work, "remote", "remove", "origin")
+            if git(work, "rev-parse", "HEAD") != state["candidate"]:
+                raise ValueError("QA copy mismatch")
+            command = process.claude_qa_argv(plan["qa"])
+            process.invoke([*command, assignment], work, timeout, output)
+            report, verdict = prompt.parse_qa_response(output.read_text(), state)
+        finally:
+            storage.remove_tree(work)
     else:
         command = ["opencode", "run", "--model", plan["implementation"], "--format", "json"]
         if state["session"] and continuation:

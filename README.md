@@ -108,7 +108,16 @@ Every command prints a run ID (`batch-xxxxxxxxxxxx`) and dashboard path (`.runs/
 ./nightshift resume ID --continue-order T02 # Continue reviewed partial edits after a stop
 ./nightshift resolve ID --decision "..."    # Unblock an escalated run (add --renew after 4 QA rounds)
 ./nightshift diff ID                        # Inspect the full diff on the private branch
+./nightshift clean --dry-run                # Preview .runs/ disk cleanup
+./nightshift clean                          # Reclaim QA clones, build caches, and old finished runs
 ```
+
+### Automatic `.runs/` Disk Hygiene
+`nightshift` prevents `.runs/` from growing unbounded during long runs:
+- **Disposable QA clones (`*-copy/`)** are deleted immediately after each QA round finishes.
+- **Build caches (`target/`, `node_modules/`, etc.)** inside `repo/` are cleaned via `git clean -fdx` as soon as a run finishes (preserving all commits, `local.git`, logs, and `index.html`).
+- **Pre-run budget & free-space guard:** Before starting a new run, `nightshift` automatically prunes the oldest **finished** (unlocked) runs if `.runs/` exceeds **20 GB** (always keeping the 5 newest runs and never touching running, paused, or escalated runs), and fails fast if less than **10 GB** of free disk space remains.
+- Run `./nightshift clean --include-stopped --include-legacy` anytime to aggressively reclaim older stopped or pre-refactor folders.
 
 To pull a finished, reviewed branch into your source repo without merging:
 ```sh
@@ -162,7 +171,8 @@ nightshift/
 │   ├── usage.py                     # Token & timing aggregation and human status formatting
 │   ├── decisions.py                 # OpenCode UI continuation reader & owner decision form
 │   ├── dashboard.py                 # Standalone HTML dashboard renderer
-│   └── splash.py                    # Splash `/v1/models` & `/status` probe and launch command
+│   ├── splash.py                    # Splash `/v1/models` & `/status` probe and launch command
+│   └── storage.py                   # Automatic .runs/ disk hygiene, retention, and cleanup CLI
 └── tests/
     └── test_frontier.py             # Offline unit test suite
 ```

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from nightshift import cli, engine, evidence, frontier, git_ops, process, prompt, splash, usage
+from nightshift import cli, engine, evidence, frontier, git_ops, process, prompt, splash, storage, usage
 
 
 def make_repo(path):
@@ -236,6 +236,36 @@ class LifecycleEngineTests(unittest.TestCase):
         self.assertEqual(summary["orders_completed"], 2)
         self.assertEqual(summary["claude_usage"]["total_tokens"], 1640)
         self.assertIn("finished", usage.human(summary))
+        # Disposable QA copies must be deleted immediately after QA finishes.
+        self.assertEqual(list(folder.glob("*-copy")), [])
+
+    def test_storage_clean_removes_qa_copies_build_artifacts_and_old_finished_runs(self):
+        # Create an older finished run with a leftover QA copy and build cache, plus an escalated run.
+        old_run = self.runs / "batch-000000000001"
+        (old_run / "01-1-001-qa-copy").mkdir(parents=True)
+        (old_run / "01-1-001-qa-copy" / "blob").write_bytes(b"x" * 4096)
+        (old_run / "batch.json").write_text(json.dumps({"status": "finished"}))
+
+        esc_run = self.runs / "batch-000000000002"
+        esc_run.mkdir(parents=True)
+        (esc_run / "batch.json").write_text(json.dumps({"status": "escalated"}))
+        (esc_run / "blob").write_bytes(b"y" * 4096)
+
+        dry = storage.clean(self.runs, max_gb=0.0, keep=0, dry_run=True)
+        self.assertEqual(dry["removed_qa_copies"], ["batch-000000000001/01-1-001-qa-copy"])
+        self.assertEqual([r["run"] for r in dry["pruned_runs"]], ["batch-000000000001"])
+        self.assertTrue(old_run.exists())
+
+        real = storage.clean(self.runs, max_gb=0.0, keep=0, dry_run=False)
+        self.assertEqual([r["run"] for r in real["pruned_runs"]], ["batch-000000000001"])
+        self.assertFalse(old_run.exists())
+        # Escalated runs are never auto-pruned.
+        self.assertTrue(esc_run.exists())
+
+    def test_enforce_budget_fails_fast_on_low_disk_space(self):
+        with patch.object(storage.shutil, "disk_usage", return_value=type("U", (), {"free": 1024})()):
+            with self.assertRaises(RuntimeError):
+                storage.enforce_budget(self.runs, min_free_gb=10.0)
 
     def test_confirmation_auto_continues_and_escalation_resolves(self):
         plan = frontier.load_plan(self.args)
