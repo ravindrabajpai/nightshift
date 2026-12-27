@@ -1,11 +1,11 @@
 __pycache__/
 *.pyc
+*.egg-info/
 .venv/
 .runs/
 .DS_Store
 .env
-
-# Existing machine-specific launcher
-/scripts/llm-switch.sh
-
 .ruff_cache/
+/models/
+*.gguf
+*.safetensors

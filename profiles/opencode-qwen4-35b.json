@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "splash/unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M#high",
+  "compaction": { "auto": true, "buffer": "20%", "keep": { "tokens": 30000 }, "background": false },
+  "providers": {
+    "splash": {
+      "name": "Splash (local)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8000/v1", "apiKey": "local" },
+      "models": {
+        "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M": {
+          "name": "Qwen4 35B A3B (Splash, local)",
+          "type": "chat",
+          "limit": { "context": 262144, "input": 229376, "output": 32768 },
+          "capabilities": {
+            "input": ["text"], "output": ["text"], "tools": true,
+            "reasoning": { "supported": true, "effort": ["high"] }
+          },
+          "variants": [{ "id": "high", "body": { "reasoning_effort": "high" } }]
+        }
+      }
+    }
+  }
+}
